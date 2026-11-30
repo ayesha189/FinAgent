@@ -37,30 +37,6 @@ const ROLE_STYLE: Record<string, string> = {
   administrator: "bg-amber-50 text-amber-800 ring-amber-300",
 };
 
-const INITIAL_DEMO_REQUESTS: RegistrationUser[] = [
-  {
-    user_id: 101,
-    name: "Sarah Jenkins",
-    email: "s.jenkins@enterprise.com",
-    role: "finance_officer",
-    created_at: new Date(Date.now() - 3600000 * 2).toISOString(),
-  },
-  {
-    user_id: 102,
-    name: "David Chen",
-    email: "d.chen@auditcorp.io",
-    role: "auditor",
-    created_at: new Date(Date.now() - 3600000 * 5).toISOString(),
-  },
-  {
-    user_id: 103,
-    name: "Marcus Vance",
-    email: "m.vance@finagent.local",
-    role: "administrator",
-    created_at: new Date(Date.now() - 3600000 * 18).toISOString(),
-  },
-];
-
 const initials = (n: string) =>
   n
     .split(/\s+/)
@@ -73,21 +49,10 @@ const fmt = (d: string) =>
 
 export default function PendingRegistrations() {
   const navigate = useNavigate();
-  const isPrimary = store("finagent_is_primary") === "true";
 
-  const [rows, setRows] = useState<RegistrationUser[]>(() => {
-    const saved = localStorage.getItem("finagent_pending_rows");
-    if (saved) {
-      try {
-        return JSON.parse(saved);
-      } catch {
-        // ignore
-      }
-    }
-    return INITIAL_DEMO_REQUESTS;
-  });
+  const [rows, setRows] = useState<RegistrationUser[]>([]);
 
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState<number | null>(null);
   const [filter, setFilter] = useState("all");
@@ -121,20 +86,16 @@ export default function PendingRegistrations() {
     setLoading(true);
     setError("");
     try {
-      const data = await api("/admin/registrations");
-      setRows(data);
-      localStorage.setItem("finagent_pending_rows", JSON.stringify(data));
-    } catch {
-      // Backend not running locally - load demo requests filtered for primary admin
-      const saved = localStorage.getItem("finagent_pending_rows");
-      if (saved) {
-        try {
-          setRows(JSON.parse(saved));
-        } catch {
-          setRows(INITIAL_DEMO_REQUESTS);
-        }
-      } else {
-        setRows(INITIAL_DEMO_REQUESTS);
+      setRows(await api("/admin/registrations"));
+    } catch (e: unknown) {
+      const err = e as Error;
+      if (err.message !== "auth") {
+        setRows([]);
+        setError(
+          err.message === "Failed to fetch"
+            ? "Cannot reach the backend. Is the server running?"
+            : err.message
+        );
       }
     } finally {
       setLoading(false);
@@ -167,20 +128,13 @@ export default function PendingRegistrations() {
         body.role = roleEdit[u.user_id];
       }
 
-      try {
-        await api(`/admin/registrations/${u.user_id}`, {
-          method: "PATCH",
-          body: JSON.stringify(body),
-        });
-      } catch {
-        // local fallback
-      }
-
-      setRows((prev) => {
-        const next = prev.filter((x) => x.user_id !== u.user_id);
-        localStorage.setItem("finagent_pending_rows", JSON.stringify(next));
-        return next;
+      await api(`/admin/registrations/${u.user_id}`, {
+        method: "PATCH",
+        body: JSON.stringify(body),
       });
+
+      // Only remove the row once the server has confirmed the decision.
+      setRows((prev) => prev.filter((x) => x.user_id !== u.user_id));
 
       setToast({
         ok: true,
@@ -217,7 +171,6 @@ export default function PendingRegistrations() {
     ["all", "All"],
     ["finance_officer", "Finance Officers"],
     ["auditor", "Auditors"],
-    ...(isPrimary ? [["administrator", "Administrators"] as [string, string]] : []),
   ];
 
   return (
@@ -278,17 +231,10 @@ export default function PendingRegistrations() {
           </button>
         </div>
 
-        {isPrimary ? (
-          <div className="mt-5 flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-4 py-2.5 text-sm text-amber-900">
-            <ShieldCheck className="h-4 w-4 shrink-0" />
-            You are the primary administrator. Administrator requests appear only to you.
-          </div>
-        ) : (
-          <div className="mt-5 flex items-center gap-2 rounded-lg border border-blue-200 bg-blue-50 px-4 py-2.5 text-sm text-blue-900">
-            <UserCheck className="h-4 w-4 shrink-0" />
-            You can review Finance Officer and Auditor requests. Administrator requests go to the primary administrator.
-          </div>
-        )}
+        <div className="mt-5 flex items-center gap-2 rounded-lg border border-blue-200 bg-blue-50 px-4 py-2.5 text-sm text-blue-900">
+          <UserCheck className="h-4 w-4 shrink-0" />
+          Review each request before the user can sign in. Every decision is written to the audit log.
+        </div>
 
         {/* Filters */}
         <div className="mt-6 flex flex-wrap items-center justify-between gap-3">

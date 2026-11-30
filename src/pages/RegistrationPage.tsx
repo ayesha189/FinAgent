@@ -10,11 +10,20 @@ import {
   Info,
   ArrowRight,
   ChevronDown,
-  Settings,
   ShieldAlert
 } from 'lucide-react';
 import './RegistrationPage.css';
+import { validateEmail, validateName, validatePassword, apiErrorMessage } from '../utils/validation';
 import laptopImg from '../assets/images/finagent_laptop_dashboard_1791527983999.jpg';
+
+const API_URL = (import.meta.env.VITE_API_URL as string | undefined) ?? 'http://localhost:8000';
+
+// Labels shown in the form -> values the API expects. Administrator is not here on purpose:
+// administrator accounts are created only by an existing administrator.
+const ROLE_VALUE: Record<string, 'finance_officer' | 'auditor'> = {
+  'Finance Officer': 'finance_officer',
+  Auditor: 'auditor',
+};
 
 export default function RegistrationPage() {
   const [form, setForm] = useState({
@@ -44,50 +53,53 @@ export default function RegistrationPage() {
     setIsDropdownOpen(false);
   }
 
-  function handleSubmit(e: React.FormEvent) {
+  async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setMessage(null);
 
-    if (!form.role) {
-      setMessage({
-        type: 'error',
-        text: 'Please select your role from the list.',
-      });
-      return;
-    }
+    const fail = (text: string) => setMessage({ type: 'error', text });
 
+    if (!form.role) return fail('Please select your role from the list.');
+    const nameProblem = validateName(form.fullName);
+    if (nameProblem) return fail(nameProblem);
+    const emailProblem = validateEmail(form.email);
+    if (emailProblem) return fail(emailProblem);
+    const passwordProblem = validatePassword(form.password);
+    if (passwordProblem) return fail(passwordProblem);
     if (form.password !== form.confirmPassword) {
-      setMessage({
-        type: 'error',
-        text: 'Passwords do not match. Please re-enter matching passwords.',
-      });
-      return;
-    }
-
-    if (form.password.length < 8) {
-      setMessage({
-        type: 'error',
-        text: 'Password must contain at least 8 characters.',
-      });
-      return;
+      return fail('Passwords do not match. Please re-enter matching passwords.');
     }
 
     setIsSubmitting(true);
+    try {
+      const res = await fetch(`${API_URL}/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: form.fullName.trim().replace(/\s+/g, ' '),
+          email: form.email.trim().toLowerCase(),
+          password: form.password,
+          role: ROLE_VALUE[form.role],
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
 
-    setTimeout(() => {
+      if (res.ok) {
+        setMessage({
+          type: 'success',
+          text: 'Your access request has been submitted. Your account is currently pending administrator approval. You will be able to log in once reviewed.',
+        });
+        setForm({ fullName: '', email: '', password: '', confirmPassword: '', role: '' });
+      } else if (res.status === 409) {
+        fail('An account with this email already exists. Try logging in instead.');
+      } else {
+        fail(apiErrorMessage(data, 'Registration failed. Please check your details and try again.'));
+      }
+    } catch {
+      fail('Cannot reach the backend. Is the server running?');
+    } finally {
       setIsSubmitting(false);
-      setMessage({
-        type: 'success',
-        text: 'Your access request has been submitted. Your account is currently pending administrator approval. You will be able to log in once reviewed.',
-      });
-      setForm({
-        fullName: '',
-        email: '',
-        password: '',
-        confirmPassword: '',
-        role: '',
-      });
-    }, 600);
+    }
   }
 
   return (
@@ -295,7 +307,6 @@ export default function RegistrationPage() {
                       <>
                         {form.role === 'Finance Officer' && <User className="w-4 h-4 text-sky-600" />}
                         {form.role === 'Auditor' && <ShieldAlert className="w-4 h-4 text-sky-600" />}
-                        {form.role === 'Administrator' && <Settings className="w-4 h-4 text-sky-600" />}
                         <span className="font-medium text-[#0B2545]">{form.role}</span>
                       </>
                     ) : (
@@ -309,7 +320,7 @@ export default function RegistrationPage() {
                   />
                 </button>
 
-                {/* Dropdown Options (Finance Officer, Auditor, Administrator) */}
+                {/* Dropdown Options (Finance Officer, Auditor). Administrators are created by an admin only. */}
                 {isDropdownOpen && (
                   <div className="role-dropdown-menu" role="listbox">
                     <div
@@ -330,16 +341,6 @@ export default function RegistrationPage() {
                     >
                       <ShieldAlert className="role-opt-icon" />
                       <span>Auditor</span>
-                    </div>
-
-                    <div
-                      className={`role-option ${form.role === 'Administrator' ? 'active' : ''}`}
-                      onClick={() => handleSelectRole('Administrator')}
-                      role="option"
-                      aria-selected={form.role === 'Administrator'}
-                    >
-                      <Settings className="role-opt-icon" />
-                      <span>Administrator</span>
                     </div>
                   </div>
                 )}
