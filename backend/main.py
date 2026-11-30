@@ -598,10 +598,17 @@ def process_invoice(iid: int, db: Session = Depends(get_db), u: User = Depends(r
 
 def invoice_detail(db, inv):
     d = row(inv)
-    for key, model in (("match", ThreeWayMatch), ("tax", TaxDecision), ("risk", RiskAssessment),
-                       ("decision", OrchestratorDecision)):
+    stamps = (("match", ThreeWayMatch, "matched_at"), ("tax", TaxDecision, "decided_at"),
+              ("risk", RiskAssessment, "assessed_at"), ("decision", OrchestratorDecision, "decided_at"))
+    latest = {}
+    for key, model, col in stamps:
         x = db.query(model).filter_by(invoice_id=inv.id).order_by(model.id.desc()).first()
-        d[key] = row(x) if x else None
+        latest[key] = (x, getattr(x, col) if x else None)
+    decided_at = latest["decision"][1]
+    for key, _, _ in stamps:
+        x, ts = latest[key]
+        stale = key != "decision" and x and decided_at and (decided_at - ts).total_seconds() > 300
+        d[key] = None if (not x or stale) else row(x)
     p = db.query(Payment).filter_by(invoice_id=inv.id).first()
     if p:
         d["payment"] = row(p)
@@ -682,6 +689,20 @@ async def reconcile_upload(file: UploadFile = File(...), db: Session = Depends(g
     bank_rows = agents.parse_statement(await file.read())
     if not bank_rows:
         raise HTTPException(400, "Statement unreadable: CSV needs columns date, description, amount, reference")
+
+    def _key(ref, d, amt, desc):
+        d = d.date() if hasattr(d, "date") else d
+        return (ref or "", d, round(float(amt), 2), desc or "")
+
+    stored = {_key(t.reference_number, t.transaction_date, t.amount, t.description)
+              for t in db.query(BankTransaction).all()}
+    total_rows = len(bank_rows)
+    bank_rows = [b for b in bank_rows
+                 if _key(b["reference"], b["date"], b["amount"], b["description"]) not in stored]
+    skipped = total_rows - len(bank_rows)
+    if not bank_rows:
+        return {"summary": {}, "results": [], "skipped": skipped}
+
     pays = db.query(Payment, Invoice).join(Invoice, Invoice.id == Payment.invoice_id)\
              .filter(Payment.payment_status == "issued").all()
     ledger = [{"id": p.id, "voucher_number": p.voucher_number, "invoice_number": i.invoice_number,
@@ -703,7 +724,7 @@ async def reconcile_upload(file: UploadFile = File(...), db: Session = Depends(g
     for r in results:
         summary[r["status"]] = summary.get(r["status"], 0) + 1
     audit.log(db, u.id, "reconcile_statement", "reconciliation", None, json.dumps(summary))
-    return {"summary": summary, "results": results}
+    return {"summary": summary, "results": results, "skipped": skipped}
 
 
 @app.get("/reconciliation")
