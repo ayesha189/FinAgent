@@ -20,6 +20,7 @@ const NAV_GROUPS: NavGroup[] = [
     label: 'Administration',
     items: [
       { to: '/admin/overview', label: 'Admin Overview', icon: 'overview' },
+      { to: '/admin/requests', label: 'Pending Registrations', icon: 'users' },
       { to: '/admin/users', label: 'User Management', icon: 'users' },
       { to: '/admin/vendors', label: 'Vendor & Blacklist', icon: 'shield' },
     ],
@@ -213,9 +214,6 @@ export const AdminShell: React.FC<AdminShellProps> = ({
                   <strong>Administrator Alerts (FR-DN-04)</strong>
                   <p>
                     <b style={{ color: 'var(--red)' }}>1 stuck task</b> detected in Orchestrator queue (INV-PK-891).
-                  </p>
-                  <p>
-                    <b>2 registration requests</b> awaiting administrator approval.
                   </p>
                   <p>
                     <b>FBR Sec 165 Withholding Statement</b> is due today.

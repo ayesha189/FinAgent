@@ -1,11 +1,11 @@
-import os, json
+import os, re, json
 from contextlib import asynccontextmanager
 from datetime import date, datetime
 from typing import Optional, Literal
 from fastapi import FastAPI, Depends, HTTPException, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.orm import Session
 
 import audit
@@ -89,7 +89,6 @@ class LoginIn(BaseModel):
 
 
 @app.post("/auth/login")
-@app.post("/auth/login")
 def login(body: LoginIn, db: Session = Depends(get_db)):
     ident = (body.email or body.username or "").strip().lower()
     user = db.query(User).filter(User.email == ident).first()
@@ -100,27 +99,66 @@ def login(body: LoginIn, db: Session = Depends(get_db)):
     audit.log(db, user.id, "login", "user", user.id)
     return {"access_token": create_token(user), "token_type": "bearer", "role": user.role, "name": user.name}
 
+# Plain ASCII emails only: no emojis, spaces or look-alike characters.
+EMAIL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._%+-]{0,62}[A-Za-z0-9])?@"
+                      r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*"
+                      r"\.[A-Za-z]{2,}$")
+
+
+def valid_email(v: str) -> str:
+    v = (v or "").strip().lower()
+    if len(v) > 150 or ".." in v or not EMAIL_RE.fullmatch(v):
+        raise ValueError("Please enter a valid email address (letters, numbers and . _ % + - only)")
+    return v
+
+
+def valid_name(v: str) -> str:
+    v = " ".join((v or "").split())
+    if len(v) < 2 or len(v) > 100:
+        raise ValueError("Name must be between 2 and 100 characters")
+    if not v[0].isalpha() or any(not (c.isalpha() or c in " .'-") for c in v):
+        raise ValueError("Name can contain only letters, spaces and . ' -")
+    return v
+
+
 class RegisterIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    name: str = Field(min_length=2, max_length=100)
-    email: str = Field(max_length=150)
-    password: str = Field(min_length=8, max_length=72)
-    role: Literal["finance_officer", "auditor"]
+    name: str
+    email: str
+    password: str = Field(min_length=8)
+    role: Literal["finance_officer", "auditor"]   # administrators are created only by an admin
+
+    @field_validator("name")
+    @classmethod
+    def _name(cls, v):
+        return valid_name(v)
+
+    @field_validator("email")
+    @classmethod
+    def _email(cls, v):
+        return valid_email(v)
+
+    @field_validator("password")
+    @classmethod
+    def _password(cls, v):
+        if len(v.encode()) > 72:
+            raise ValueError("Password is too long (72 bytes at most)")
+        if not v.strip():
+            raise ValueError("Password cannot be blank")
+        return v
 
 
 @app.post("/auth/register", status_code=201)
 def register(b: RegisterIn, db: Session = Depends(get_db)):
-    email = b.email.strip().lower()
-    if "@" not in email or " " in email:
-        raise HTTPException(422, "Please enter a valid email address")
-    if db.query(User).filter(User.email == email).first():
+    if db.query(User).filter(User.email == b.email).first():
         raise HTTPException(409, "An account with this email already exists")
-    nu = User(name=b.name.strip(), email=email, password_hash=hash_password(b.password),
+    nu = User(name=b.name, email=b.email, password_hash=hash_password(b.password),
               role=b.role, status="pending")
     db.add(nu)
     db.commit()
     audit.log(db, nu.id, "register", "user", nu.id, f"requested role={b.role}")
     return {"ok": True}
+
 
 @app.get("/auth/me")
 def me(user: User = Depends(current_user)):
@@ -164,6 +202,14 @@ def patch_user(uid: int, b: UserPatch, db: Session = Depends(get_db), u: User = 
     t = db.get(User, uid)
     if not t:
         raise HTTPException(404, "User not found")
+    if b.role is not None and b.role not in (FO, ADMIN, AUDITOR):
+        raise HTTPException(400, "role must be finance_officer, administrator or auditor")
+    if b.status is not None and b.status not in ("active", "blocked", "pending", "rejected"):
+        raise HTTPException(400, "status must be active, blocked, pending or rejected")
+    removes_admin = t.role == ADMIN and t.status == "active" and (
+        (b.status is not None and b.status != "active") or (b.role is not None and b.role != ADMIN))
+    if removes_admin and db.query(User).filter(User.role == ADMIN, User.status == "active").count() <= 1:
+        raise HTTPException(409, "Cannot remove the last active administrator")
     for f in ("name", "role", "status"):
         if getattr(b, f) is not None:
             setattr(t, f, getattr(b, f))
@@ -172,6 +218,36 @@ def patch_user(uid: int, b: UserPatch, db: Session = Depends(get_db), u: User = 
     db.commit()
     audit.log(db, u.id, "update_user", "user", uid, b.model_dump_json(exclude={"password"}))
     return {"ok": True}
+
+
+# ---- registration requests (pending accounts) ----
+class DecisionIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    decision: Literal["approve", "reject"]
+    role: Optional[Literal["finance_officer", "auditor"]] = None   # admin may correct the requested role
+
+
+@app.get("/admin/registrations")
+def pending_registrations(db: Session = Depends(get_db), u: User = Depends(require(ADMIN))):
+    rows = db.query(User).filter(User.status == "pending").order_by(User.created_at).all()
+    return [{"user_id": x.id, "name": x.name, "email": x.email, "role": x.role,
+             "created_at": x.created_at.isoformat() + "Z"} for x in rows]
+
+
+@app.patch("/admin/registrations/{uid}")
+def decide_registration(uid: int, b: DecisionIn, db: Session = Depends(get_db), u: User = Depends(require(ADMIN))):
+    t = db.get(User, uid)
+    if not t or t.status != "pending":
+        raise HTTPException(404, "No pending registration with this id")
+    if b.decision == "approve":
+        t.status = "active"
+        if b.role:
+            t.role = b.role
+    else:
+        t.status = "rejected"
+    db.commit()
+    audit.log(db, u.id, f"registration_{b.decision}", "user", uid, f"role={t.role}")
+    return {"user_id": t.id, "status": t.status, "role": t.role}
 
 
 @app.get("/admin/settings")

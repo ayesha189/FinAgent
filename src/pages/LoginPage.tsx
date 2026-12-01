@@ -8,6 +8,7 @@ import {
   type ComplaintRecipient,
 } from '../utils/complaints';
 import './RegistrationPage.css';
+import { validateEmail } from '../utils/validation';
 
 const API_URL = (import.meta.env.VITE_API_URL as string | undefined) ?? 'http://localhost:8000';
 
@@ -31,9 +32,18 @@ export default function LoginPage() {
   async function handleLogin(e: React.FormEvent) {
     e.preventDefault();
     setStatusMessage(null);
-    setIsLoading(true);
 
     const cleanEmail = email.trim().toLowerCase();
+    const emailProblem = validateEmail(cleanEmail);
+    if (emailProblem) {
+      setStatusMessage({ type: 'error', text: emailProblem });
+      return;
+    }
+    if (!password) {
+      setStatusMessage({ type: 'error', text: 'Please enter your password.' });
+      return;
+    }
+    setIsLoading(true);
 
     // Check if live backend API is available
     try {
@@ -51,7 +61,7 @@ export default function LoginPage() {
         localStorage.setItem('finagent_is_primary', data.is_primary ? 'true' : 'false');
 
         if (data.role === 'administrator') {
-          navigate('/admin/registrations');
+          navigate('/admin/requests');
           return;
         } else if (data.role === 'finance_officer') {
           navigate('/officer/dashboard');
