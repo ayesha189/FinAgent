@@ -262,8 +262,8 @@ export function LiveReview() {
     const cur = items[sel];
 
     // R6_timeout means at least one agent failed; a failed agent has no result (null).
-    const failedAgents = cur && cur.decision?.rule_applied === 'R6_timeout'
-        ? [!cur.match && 'match', !cur.tax && 'tax', !cur.risk && 'risk'].filter(Boolean).join(', ')
+       const failedAgents = cur && cur.decision?.rule_applied === 'R6_timeout'
+        ? (/did not respond:\s*([a-z, ]+)/i.exec(cur.decision?.reason ?? '')?.[1]?.trim().replace(/\.$/, '') || 'unknown')
         : '';
 
     async function retry(id: number) {
