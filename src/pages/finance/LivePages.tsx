@@ -461,16 +461,17 @@ export function LiveReconcile() {
         catch (e) { setError(msg(e)); }
     }
 
-    const label: Record<string, string> = {
+        const label: Record<string, string> = {
         matched: 'Matched', amount_mismatch: 'Amount mismatch',
         unmatched_bank: 'Not in our records', unmatched_ledger: 'Not on bank statement',
+        credit_entry: 'Money received (not a payment)',
     };
 
     return (
         <div className="page page-enter">
             <section className="opening compact-opening">
                 <div><p className="date">Bank reconciliation</p><h2>Match the bank statement with issued vouchers</h2>
-                    <p>CSV columns needed: date, description, amount, reference.</p></div>
+                    <p>CSV columns needed: date, description, amount, reference. Use a minus amount for payments made (e.g. -11800) and a plus amount for money received.</p></div>
                 <Btn kind="primary" onClick={() => fileRef.current?.click()} disabled={busy}>{busy ? 'Importing...' : 'Import statement'}</Btn>
             </section>
             <input ref={fileRef} type="file" accept=".csv" style={{ display: 'none' }}

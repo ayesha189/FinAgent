@@ -749,7 +749,7 @@ def dispute(b: DisputeIn, db: Session = Depends(get_db), u: User = Depends(requi
         raise HTTPException(400, "No payment-linked mismatch found for this record")
     pay = db.get(Payment, r.payment_id)
     inv = db.get(Invoice, pay.invoice_id)
-    bank_amt = db.get(BankTransaction, r.bank_transaction_id).amount if r.bank_transaction_id else 0.0
+    bank_amt = abs(db.get(BankTransaction, r.bank_transaction_id).amount) if r.bank_transaction_id else 0.0
     vendor = db.get(Vendor, inv.vendor_id)
     mail = agents.draft_dispute(inv.vendor_name, inv.invoice_number, pay.amount, bank_amt, vendor.contact_email or "")
     audit.log(db, u.id, "draft_dispute_email", "reconciliation", r.id)

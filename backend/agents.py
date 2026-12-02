@@ -162,7 +162,8 @@ def file_hash(path):
 
 
 def parse_statement(data: bytes):
-    """Bank statement CSV with columns: date, description, amount, reference."""
+    """Bank statement CSV with columns: date, description, amount, reference.
+    Amount keeps its sign: negative = money out, positive = money in."""
     rows = []
     reader = csv.DictReader(io.StringIO(data.decode("utf-8-sig", errors="ignore")))
     for r in reader:
@@ -171,35 +172,39 @@ def parse_statement(data: bytes):
         if amt is None:
             continue
         rows.append({"date": parse_date(r.get("date", "")), "description": r.get("description", ""),
-                     "amount": abs(amt), "reference": r.get("reference", "")})
+                     "amount": amt, "reference": r.get("reference", "")})
     return rows
 
 
 def reconcile(bank_rows, ledger_rows):
-    """ledger_rows: dicts with id, voucher_number, invoice_number, amount, date. Rule-based."""
+    """ledger_rows: dicts with id, voucher_number, invoice_number, amount, date.
+    Only money-out (negative) bank rows are matched to vouchers. Money-in rows are credit_entry."""
     used, out = set(), []
     for i, b in enumerate(bank_rows):
+        if b["amount"] >= 0:
+            out.append({"bank_index": i, "payment_id": None, "status": "credit_entry", "discrepancy": 0.0})
+            continue
+        paid = -b["amount"]
         text = (b["reference"] + " " + b["description"]).lower()
         hit = next((l for l in ledger_rows if l["id"] not in used and (
             l["voucher_number"].lower() in text or
             (l["invoice_number"] and l["invoice_number"].lower() in text))), None)
         if not hit:
             hit = next((l for l in ledger_rows if l["id"] not in used
-                        and abs(l["amount"] - b["amount"]) < 0.01
+                        and abs(l["amount"] - paid) < 0.01
                         and (not b["date"] or abs((b["date"] - l["date"]).days) <= 5)), None)
         if hit:
             used.add(hit["id"])
-            diff = round(b["amount"] - hit["amount"], 2)
+            diff = round(paid - hit["amount"], 2)
             out.append({"bank_index": i, "payment_id": hit["id"],
                         "status": "matched" if abs(diff) < 0.01 else "amount_mismatch", "discrepancy": diff})
         else:
-            out.append({"bank_index": i, "payment_id": None, "status": "unmatched_bank", "discrepancy": b["amount"]})
+            out.append({"bank_index": i, "payment_id": None, "status": "unmatched_bank", "discrepancy": paid})
     for l in ledger_rows:
         if l["id"] not in used:
             out.append({"bank_index": None, "payment_id": l["id"], "status": "unmatched_ledger",
                         "discrepancy": -l["amount"]})
     return out
-
 
 def draft_dispute(vendor, invoice_no, ledger_amount, bank_amount, to="", max_len=700):
     diff = round(bank_amount - ledger_amount, 2)
