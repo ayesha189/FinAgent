@@ -6,7 +6,7 @@ from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Backgroun
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import func
+from sqlalchemy import func, text
 from sqlalchemy.orm import Session
 from fastapi_mail import FastMail, MessageSchema, ConnectionConfig, MessageType
 import audit
@@ -528,6 +528,7 @@ def correct_fields(iid: int, b: InvoiceFields, db: Session = Depends(get_db), u:
 
 
 def issue_voucher(db, inv, approved_by):
+    db.execute(text("SELECT pg_advisory_xact_lock(918274)"))
     n = (db.query(Payment).count() or 0) + 1
     voucher = f"PV-{date.today().year}-{n:05d}"
     path, h = agents.make_payment_file(voucher, inv.vendor_name, inv.invoice_number, inv.total_amount)
@@ -551,7 +552,7 @@ def process_invoice(iid: int, db: Session = Depends(get_db), u: User = Depends(r
     s = get_settings(db)
     vendor = db.get(Vendor, inv.vendor_id)
     prior = db.query(Invoice).filter(Invoice.vendor_id == inv.vendor_id, Invoice.id != inv.id,
-                                     Invoice.processing_status.in_(["approved", "pending_review", "rejected", "blocked"])).all()
+                                     Invoice.processing_status.in_(["approved", "paid", "pending_review", "rejected", "blocked"])).all()
     amounts = [p.total_amount for p in prior if p.total_amount]
     risk_ctx = {
         "duplicate": db.query(Invoice).filter(Invoice.vendor_id == inv.vendor_id, Invoice.id != inv.id,
@@ -624,6 +625,22 @@ def list_invoices(status: Optional[str] = None, db: Session = Depends(get_db),
         q = q.filter(Invoice.processing_status == status)
     return [row(i) for i in q.order_by(Invoice.id.desc()).all()]
 
+@app.get("/invoices/due-soon")
+def due_soon(days: int = 7, db: Session = Depends(get_db),
+             u: User = Depends(require(FO, ADMIN))):
+    today = date.today()
+    q = (db.query(Invoice)
+           .filter(Invoice.processing_status.in_(["approved", "pending_review"]),
+                   Invoice.due_date.isnot(None),
+                   Invoice.due_date <= today + timedelta(days=days))
+           .order_by(Invoice.due_date))
+    out = []
+    for i in q.all():
+        d = row(i)
+        left = (i.due_date - today).days
+        d["days_left"], d["overdue"] = left, left < 0
+        out.append(d)
+    return out
 
 @app.get("/invoices/{iid}")
 def get_invoice(iid: int, db: Session = Depends(get_db), u: User = Depends(require(FO, ADMIN, AUDITOR))):
@@ -714,12 +731,20 @@ async def reconcile_upload(file: UploadFile = File(...), db: Session = Depends(g
                              amount=b["amount"], description=b["description"])
         db.add(bt); db.flush()
         bank_ids[idx] = bt.id
+        paid_ids = []
     for r in results:
         db.add(Reconciliation(payment_id=r["payment_id"], bank_transaction_id=bank_ids.get(r["bank_index"]),
                               match_status=r["status"], discrepancy_amount=r["discrepancy"]))
         if r["status"] == "matched" and r["payment_id"]:
-            db.get(Payment, r["payment_id"]).payment_status = "reconciled"
+            pay = db.get(Payment, r["payment_id"])
+            pay.payment_status = "reconciled"
+            inv = db.get(Invoice, pay.invoice_id)
+            if inv and inv.processing_status == "approved":
+                inv.processing_status = "paid"
+                paid_ids.append(inv.id)
     db.commit()
+    for iid in paid_ids:
+        audit.log(db, u.id, "invoice_paid", "invoice", iid, "matched in bank reconciliation")
     summary = {}
     for r in results:
         summary[r["status"]] = summary.get(r["status"], 0) + 1

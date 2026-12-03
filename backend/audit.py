@@ -3,7 +3,7 @@ import hashlib
 from datetime import datetime
 from sqlalchemy.orm import Session
 from models import AuditLog
-
+from sqlalchemy import text
 GENESIS = "0" * 64
 
 
@@ -14,6 +14,7 @@ def _hash(prev, user_id, entity_type, entity_id, action, details, ts):
 
 def log(db: Session, user_id, action, entity_type, entity_id=None, details=""):
     """Append one row to the hash-chained audit log (never edited or deleted)."""
+    db.execute(text("SELECT pg_advisory_xact_lock(918273)"))   # <-- NEW: ek waqt mein ek hi writer
     last = db.query(AuditLog).order_by(AuditLog.id.desc()).first()
     prev = last.current_hash if last else GENESIS
     ts = datetime.utcnow().isoformat()
