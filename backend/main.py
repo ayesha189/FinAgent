@@ -10,6 +10,7 @@ from sqlalchemy import func, text
 from sqlalchemy.orm import Session
 from fastapi_mail import FastMail, MessageSchema, ConnectionConfig, MessageType
 import audit
+import uploads
 import agents
 from database import Base, engine, get_db, SessionLocal
 from models import *
@@ -495,12 +496,16 @@ def invoice_ready(inv):
 @app.post("/invoices/upload")
 async def upload_invoice(file: UploadFile = File(...), db: Session = Depends(get_db),
                          u: User = Depends(require(FO))):
-    data = await file.read()
-    os.makedirs("uploads", exist_ok=True)
-    path = f"uploads/{datetime.utcnow():%Y%m%d%H%M%S}_{os.path.basename(file.filename)}"
+    try:
+        data, ext = await uploads.read_upload(file)
+    except HTTPException as e:
+        audit.log(db, u.id, "upload_rejected", "invoice", None,
+                  f"file={uploads.clean_name(file.filename)}, reason={e.detail}")
+        raise
+    path = uploads.safe_path(ext)
     with open(path, "wb") as fh:
         fh.write(data)
-    fields, conf, llm_used = agents.extract_fields(agents.read_text(file.filename, data))
+    fields, conf, llm_used = agents.extract_fields(agents.read_text(path, data))
     inv = Invoice(**fields, confidence_score=conf, document_path=path, created_by=u.id)
     if fields["vendor_name"]:
         inv.vendor_id = get_or_create_vendor(db, fields["vendor_name"]).id
@@ -703,7 +708,13 @@ def payment_file(pid: int, db: Session = Depends(get_db), u: User = Depends(requ
 @app.post("/reconciliation/upload")
 async def reconcile_upload(file: UploadFile = File(...), db: Session = Depends(get_db),
                            u: User = Depends(require(FO))):
-    bank_rows = agents.parse_statement(await file.read())
+    try:
+        data, _ = await uploads.read_upload(file, allowed={".csv"})
+    except HTTPException as e:
+        audit.log(db, u.id, "upload_rejected", "reconciliation", None,
+                  f"file={uploads.clean_name(file.filename)}, reason={e.detail}")
+        raise
+    bank_rows = agents.parse_statement(data)
     if not bank_rows:
         raise HTTPException(400, "Statement unreadable: CSV needs columns date, description, amount, reference")
 

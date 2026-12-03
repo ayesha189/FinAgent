@@ -54,6 +54,16 @@ export function LiveInvoice() {
 
     async function onFile(file: File) {
         reset();
+        // CHANGED (1/3): client-side extension and size check before uploading
+        const ext = file.name.toLowerCase().match(/\.[^.]+$/)?.[0] ?? '';
+        if (!['.pdf', '.png', '.jpg', '.jpeg', '.txt', '.eml'].includes(ext)) {
+            setError('Only PDF, PNG, JPG, TXT or EML files are allowed.');
+            return;
+        }
+        if (file.size > 10 * 1024 * 1024) {
+            setError('File is too large. Maximum size is 10 MB.');
+            return;
+        }
         setBusy('Reading the document and extracting fields...');
         try {
             const fd = new FormData();
@@ -118,7 +128,8 @@ export function LiveInvoice() {
                 </div>
             </section>
 
-            <input ref={fileRef} type="file" accept=".pdf,.png,.jpg,.jpeg,.txt" style={{ display: 'none' }}
+            {/* CHANGED (2/3): accept now includes .eml */}
+            <input ref={fileRef} type="file" accept=".pdf,.png,.jpg,.jpeg,.txt,.eml" style={{ display: 'none' }}
                 onChange={(e) => { const f = e.target.files?.[0]; if (f) onFile(f); e.target.value = ''; }} />
 
             <ErrorBox text={error} />
@@ -133,7 +144,8 @@ export function LiveInvoice() {
             {!up && !busy && (
                 <button className="upload-zone" type="button" onClick={() => fileRef.current?.click()}>
                     <strong>Choose an invoice file</strong>
-                    <p>PDF, PNG, JPG or TXT</p>
+                    {/* CHANGED (3/3): label shows EML and the size limit */}
+                    <p>PDF, PNG, JPG, TXT or EML (max 10 MB)</p>
                     <span className="action action-primary">Browse files from computer</span>
                 </button>
             )}
