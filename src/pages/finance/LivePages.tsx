@@ -479,7 +479,7 @@ export function LiveReconcile() {
         catch (e) { setError(msg(e)); }
     }
 
-    const label: Record<string, string> = {
+        const label: Record<string, string> = {
         matched: 'Matched', amount_mismatch: 'Amount mismatch',
         unmatched_bank: 'Not in our records', unmatched_ledger: 'Not on bank statement',
         credit_entry: 'Money received (not a payment)',

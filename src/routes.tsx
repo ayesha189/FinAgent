@@ -35,7 +35,7 @@ export const router = createBrowserRouter([
       { path: "deadlines", Component: DeadlinesCalendar },
       { path: "integrations-security", Component: IntegrationsSecurity },
       { path: "requests", Component: PendingRegistrations },
-      { path: "registrations", element: <Navigate replace to="/admin/users" /> },
+      { path: "registrations", element: <Navigate replace to="/admin/requests" /> },
       { path: "dashboard", element: <Navigate replace to="/admin/overview" /> },
     ],
   },

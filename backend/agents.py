@@ -330,6 +330,11 @@ def forecast(monthly_net: list, horizon: int = 3) -> dict:
     mx, my = sum(xs) / n, sum(monthly_net) / n
     slope = sum((x - mx) * (y - my) for x, y in zip(xs, monthly_net)) / sum((x - mx) ** 2 for x in xs)
     icpt = my - slope * mx
+    if n >= 24:  # two full years: add a month-of-year seasonal adjustment on top of the trend
+        resid = [y - (icpt + slope * x) for x, y in zip(xs, monthly_net)]
+        season = [sum(resid[m::12]) / len(resid[m::12]) for m in range(12)]
+        return {"method": "seasonal_trend", "note": "24+ months of history: linear trend plus yearly seasonality.",
+                "values": [round(icpt + slope * (n + i) + season[(n + i) % 12], 2) for i in range(horizon)]}
     return {"method": "linear_trend", "note": "6+ months of history: linear trend used.",
             "values": [round(icpt + slope * (n + i), 2) for i in range(horizon)]}
 

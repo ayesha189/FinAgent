@@ -52,7 +52,7 @@ export default function PendingRegistrations() {
   const isPrimary = store("finagent_is_primary") === "true";
   const [rows, setRows] = useState<RegistrationUser[]>([]);
 
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState<number | null>(null);
   const [filter, setFilter] = useState("all");
@@ -86,11 +86,16 @@ export default function PendingRegistrations() {
     setLoading(true);
     setError("");
     try {
-      const data = await api("/admin/registrations");
-      setRows(data);
-    } catch (e) {
-      if ((e as Error).message !== "auth") {
-        setError("Could not load registrations. Is the backend running?");
+      setRows(await api("/admin/registrations"));
+    } catch (e: unknown) {
+      const err = e as Error;
+      if (err.message !== "auth") {
+        setRows([]);
+        setError(
+          err.message === "Failed to fetch"
+            ? "Cannot reach the backend. Is the server running?"
+            : err.message
+        );
       }
     } finally {
       setLoading(false);
@@ -108,12 +113,13 @@ export default function PendingRegistrations() {
   }, [toast]);
 
   const handleLogout = () => {
-    localStorage.removeItem("finagent_token");
-    localStorage.removeItem("finagent_role");
-    localStorage.removeItem("finagent_name");
-    localStorage.removeItem("finagent_is_primary");
-    navigate("/login");
+    ["finagent_token", "finagent_role", "finagent_name", "finagent_is_primary"].forEach((k) => {
+      localStorage.removeItem(k);
+      sessionStorage.removeItem(k);
+    });
+    navigate("/login", { replace: true });
   };
+
   const decide = async (u: RegistrationUser, decision: "approve" | "reject") => {
     setBusy(u.user_id);
     try {
@@ -127,7 +133,7 @@ export default function PendingRegistrations() {
         body: JSON.stringify(body),
       });
 
-      // Only reached if the backend said OK
+      // Only remove the row once the server has confirmed the decision.
       setRows((prev) => prev.filter((x) => x.user_id !== u.user_id));
 
       setToast({
@@ -165,7 +171,6 @@ export default function PendingRegistrations() {
     ["all", "All"],
     ["finance_officer", "Finance Officers"],
     ["auditor", "Auditors"],
-    ...(isPrimary ? [["administrator", "Administrators"] as [string, string]] : []),
   ];
 
   return (
@@ -199,7 +204,7 @@ export default function PendingRegistrations() {
               Finance Officer View →
             </Link>
             <span className="text-xs px-2.5 py-1 bg-amber-100 border border-amber-300 text-amber-900 rounded-md font-semibold">
-              Primary Administrator
+              {isPrimary ? "Primary Administrator" : "Administrator"}
             </span>
             <button
               onClick={handleLogout}
@@ -226,17 +231,10 @@ export default function PendingRegistrations() {
           </button>
         </div>
 
-        {isPrimary ? (
-          <div className="mt-5 flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-4 py-2.5 text-sm text-amber-900">
-            <ShieldCheck className="h-4 w-4 shrink-0" />
-            You are the primary administrator. Administrator requests appear only to you.
-          </div>
-        ) : (
-          <div className="mt-5 flex items-center gap-2 rounded-lg border border-blue-200 bg-blue-50 px-4 py-2.5 text-sm text-blue-900">
-            <UserCheck className="h-4 w-4 shrink-0" />
-            You can review Finance Officer and Auditor requests. Administrator requests go to the primary administrator.
-          </div>
-        )}
+        <div className="mt-5 flex items-center gap-2 rounded-lg border border-blue-200 bg-blue-50 px-4 py-2.5 text-sm text-blue-900">
+          <UserCheck className="h-4 w-4 shrink-0" />
+          Review each request before the user can sign in. Every decision is written to the audit log.
+        </div>
 
         {/* Filters */}
         <div className="mt-6 flex flex-wrap items-center justify-between gap-3">

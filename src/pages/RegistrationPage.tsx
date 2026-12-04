@@ -12,14 +12,14 @@ import {
   ShieldAlert
 } from 'lucide-react';
 import './RegistrationPage.css';
+import { validateEmail, validateName, validatePassword, apiErrorMessage } from '../utils/validation';
 import laptopImg from '../assets/images/finagent_laptop_dashboard_1791527983999.jpg';
-const API_URL = (import.meta.env.VITE_API_URL as string | undefined) ?? 'http://localhost:8000';
-const EMAIL_PATTERN = /^[a-z0-9._%+-]+@[a-z0-9-]+(\.[a-z0-9-]+)*\.[a-z]{2,}$/;
 
-function isValidEmail(value: string): boolean {
-  return value.length <= 254 && EMAIL_PATTERN.test(value);
-}
-const ROLE_TO_API: Record<string, string> = {
+const API_URL = (import.meta.env.VITE_API_URL as string | undefined) ?? 'http://localhost:8000';
+
+// Labels shown in the form -> values the API expects. Administrator is not here on purpose:
+// administrator accounts are created only by an existing administrator.
+const ROLE_VALUE: Record<string, 'finance_officer' | 'auditor'> = {
   'Finance Officer': 'finance_officer',
   Auditor: 'auditor',
 };
@@ -52,33 +52,22 @@ export default function RegistrationPage() {
     setIsDropdownOpen(false);
   }
 
-    async function handleSubmit(e: React.FormEvent) {
+  async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setMessage(null);
-    if (!isValidEmail(form.email.trim().toLowerCase())) {
-      setMessage({
-        type: 'error',
-        text: 'Please enter a valid email address, for example name@organization.com. Emojis and special characters are not allowed.',
-      });
-      return;
-    }
-    if (!form.role) {
-      setMessage({ type: 'error', text: 'Please select your role from the list.' });
-      return;
-    }
 
+    const fail = (text: string) => setMessage({ type: 'error', text });
+
+    const nameProblem = validateName(form.fullName);
+    if (nameProblem) return fail(nameProblem);
+    const emailProblem = validateEmail(form.email);
+    if (emailProblem) return fail(emailProblem);
+    const passwordProblem = validatePassword(form.password);
+    if (passwordProblem) return fail(passwordProblem);
     if (form.password !== form.confirmPassword) {
-      setMessage({
-        type: 'error',
-        text: 'Passwords do not match. Please re-enter matching passwords.',
-      });
-      return;
+      return fail('Passwords do not match. Please re-enter matching passwords.');
     }
-
-    if (form.password.length < 8) {
-      setMessage({ type: 'error', text: 'Password must contain at least 8 characters.' });
-      return;
-    }
+    if (!form.role) return fail('Please select your role from the list.');
 
     setIsSubmitting(true);
     try {
@@ -86,29 +75,27 @@ export default function RegistrationPage() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          name: form.fullName.trim(),
+          name: form.fullName.trim().replace(/\s+/g, ' '),
           email: form.email.trim().toLowerCase(),
           password: form.password,
-          role: ROLE_TO_API[form.role],
+          role: ROLE_VALUE[form.role],
         }),
       });
       const data = await res.json().catch(() => ({}));
 
-      if (!res.ok) {
-        let text = 'Registration failed. Please try again.';
-        if (typeof data.detail === 'string') text = data.detail;
-        else if (Array.isArray(data.detail)) text = 'Please check your details and try again.';
-        setMessage({ type: 'error', text });
-        return;
+      if (res.ok) {
+        setMessage({
+          type: 'success',
+          text: 'Your access request has been submitted. Your account is currently pending administrator approval. You will be able to log in once reviewed.',
+        });
+        setForm({ fullName: '', email: '', password: '', confirmPassword: '', role: '' });
+      } else if (res.status === 409) {
+        fail('An account with this email already exists. Try logging in instead.');
+      } else {
+        fail(apiErrorMessage(data, 'Registration failed. Please check your details and try again.'));
       }
-
-      setMessage({
-        type: 'success',
-        text: 'Your access request has been submitted. Your account is currently pending administrator approval. You will be able to log in once reviewed.',
-      });
-      setForm({ fullName: '', email: '', password: '', confirmPassword: '', role: '' });
     } catch {
-      setMessage({ type: 'error', text: 'Could not reach the server. Is the backend running?' });
+      fail('Cannot reach the backend. Is the server running?');
     } finally {
       setIsSubmitting(false);
     }
@@ -332,7 +319,7 @@ export default function RegistrationPage() {
                   />
                 </button>
 
-                {/* Dropdown Options (Finance Officer, Auditor, Administrator) */}
+                {/* Dropdown Options (Finance Officer, Auditor). Administrators are created by an admin only. */}
                 {isDropdownOpen && (
                   <div className="role-dropdown-menu" role="listbox">
                     <div

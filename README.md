@@ -38,7 +38,7 @@ The platform is designed for organisations that cannot send financial data to ex
 | **Auditor** | Read-only oversight: audit trail with hash-chain verification, decision review, reports and forecasts, tax annexures. |
 | **Administrator** | Approve or reject registrations, manage users and roles, configure policies and thresholds, monitor system health, view the audit trail. |
 
-The **primary administrator** is a single seeded account with additional authority. Only the primary administrator can approve or create other administrators or change another administrator's status. The primary administrator cannot be blocked, and the system refuses to block the last active administrator.
+Administrator accounts are created only by an existing administrator, and the system refuses to block, demote or remove the last active administrator.
 
 ### Use cases
 
@@ -105,7 +105,11 @@ An orchestrator coordinates four specialised agents and combines their outputs u
 │   │   └── finance/                          Finance Officer workspace
 │   ├── auditor-shell.tsx · auditor-pages.tsx Auditor portal
 │   └── utils/reconciliationParser.ts         Statement parsing helpers
-├── auth_module.py                            API: authentication, registration, administration
+├── backend/                                  FastAPI service (run from this folder)
+│   ├── main.py                               Routes: auth, admin, invoices, reconciliation, reports, audit
+│   ├── agents.py                             Extraction, tax check, risk check, orchestrator, forecast
+│   ├── models.py · database.py · security.py · audit.py
+│   └── requirements.txt
 ├── reconciliation_parser.py                  Rule-based reconciliation engine
 ├── public/                                   Static assets
 └── README.md
@@ -131,29 +135,32 @@ The development server runs at `http://localhost:3000`.
 ### Backend
 
 ```bash
+cd backend
 python -m venv .venv
 source .venv/bin/activate                 # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
 
-pip install fastapi uvicorn sqlalchemy "passlib[bcrypt]" "bcrypt<4.1" \
-            python-jose email-validator pydantic
-
-python auth_module.py                     # creates the primary administrator (once)
-uvicorn auth_module:app --reload          # serves the API at http://localhost:8000
+# create the first accounts (see "First sign-in" below), then start the API
+uvicorn main:app --reload                 # serves the API at http://localhost:8000
 ```
 
 Interactive API documentation is available at `http://localhost:8000/docs`.
 
-> **Cross-origin access.** The API currently allows requests only from `http://localhost:5173`. The frontend runs on port 3000, so add `"http://localhost:3000"` to `allow_origins` in `auth_module.py` before connecting the two.
+> **Cross-origin access.** The API allows requests from `http://localhost:3000` and `http://localhost:5173`. For a deployed frontend, add its address to `allow_origins` in `backend/main.py`, or the browser will block every request.
 
 ### First sign-in
 
-Sign in with the primary administrator created by the seed command. Unless overridden through environment variables, the development defaults are:
+New people register from the website and wait for approval, so the very first administrator has to be seeded. On the first start, if the database has no users and `SEED_PASSWORD` is set, the API creates one administrator, one finance officer and one auditor:
 
-| Email | Password |
-|---|---|
-| `finagent@finagent.local` | `12341234` |
+```bash
+export SEED_PASSWORD='choose-a-strong-password'
+export ADMIN_EMAIL=you@example.com
+export OFFICER_EMAIL=officer@example.com
+export AUDITOR_EMAIL=auditor@example.com
+uvicorn main:app --reload
+```
 
-These defaults are for local development only. Set your own values before sharing or deploying.
+Use `python set_users.py` later to change those accounts' emails and password. Do not commit real credentials.
 
 ## Configuration
 
@@ -162,10 +169,10 @@ These defaults are for local development only. Set your own values before sharin
 | Variable | Description | Default |
 |---|---|---|
 | `DATABASE_URL` | SQLAlchemy connection string | `sqlite:///./finagent.db` |
-| `JWT_SECRET` | Key used to sign access tokens. Use a long random value. | `CHANGE-ME-in-env-file` |
-| `PRIMARY_ADMIN_EMAIL` | Email of the seeded primary administrator | `finagent@finagent.local` |
-| `PRIMARY_ADMIN_PASSWORD` | Password of the seeded primary administrator | `12341234` |
-| `PRIMARY_ADMIN_NAME` | Display name of the primary administrator | `finagent` |
+| `JWT_SECRET` | Key used to sign access tokens. Always set a long random value. | `dev-secret-change-me` |
+| `SEED_PASSWORD` | Password for the three seeded accounts on first start (nothing is seeded if unset) | none |
+| `ADMIN_EMAIL` · `OFFICER_EMAIL` · `AUDITOR_EMAIL` | Emails of the seeded accounts | see `backend/main.py` |
+| `OLLAMA_URL` · `OLLAMA_MODEL` | Local language model used for extraction and explanations | `http://localhost:11434` · `qwen2.5:1.5b` |
 
 ```bash
 export DATABASE_URL="postgresql+psycopg2://finagent:password@localhost:5432/finagent"
@@ -182,10 +189,10 @@ VITE_API_URL=http://localhost:8000
 
 ## Authentication and approval workflow
 
-1. A person requests access from the registration page and selects a role.
-2. The server stores the request with status `pending`. A client can never set its own status.
-3. An administrator reviews the request under **Pending Registrations**. Administrator requests are visible to, and decided by, the primary administrator only.
-4. Approval sets the status to `active` and the user can sign in. Rejected, pending and blocked accounts receive a clear message and no token.
+1. A person requests access from the registration page and selects **Finance Officer** or **Auditor**. Administrator accounts cannot be requested publicly.
+2. Names and emails are validated on the page and again on the server (plain letters and ASCII emails only, no emojis). The server stores the request with status `pending`. A client can never set its own status.
+3. An administrator reviews the request under **Pending Registrations**, and may correct the requested role before approving.
+4. Approval sets the status to `active` and the user can sign in. Pending, rejected and blocked accounts receive a clear message and no token.
 5. Every API request re-reads the account from the database, so blocking or changing a role takes effect immediately.
 
 Account states: `pending` · `active` · `rejected` · `blocked`
@@ -193,9 +200,9 @@ Account states: `pending` · `active` · `rejected` · `blocked`
 Guarantees enforced by the API:
 
 - Approval can never promote a user to administrator.
-- Only the primary administrator can create administrator accounts.
-- The primary administrator and the last active administrator cannot be blocked.
-- Every administrative action is written to the audit log.
+- Only an existing administrator can create administrator accounts.
+- The last active administrator cannot be blocked, demoted or removed.
+- Registration, approval, rejection and login are written to the hash-chained audit log.
 
 ## Security
 
@@ -208,27 +215,34 @@ Guarantees enforced by the API:
 
 ## Implementation status
 
+Measured against the 70 functional requirements in the SRS: roughly 62% covered (done requirements count in full, simplified ones count half).
+
 | Area | Status |
 |---|---|
-| Landing, login and registration pages | Interface complete. Login is connected to the API. Registration is not yet connected. |
-| Administrator: Pending Registrations | Connected to the API |
-| Administrator: Overview, User Management, Policies and AI, Integrations and Security, Monitoring and Audit | Interface complete, using sample data |
-| Finance Officer workspace | Interface complete, using sample data. Reconciliation matching logic implemented in `reconciliation_parser.py` and `reconciliationParser.ts` |
-| Auditor portal | Interface complete, using sample data |
-| Hash-chained audit log | Designed. Backend implementation in progress |
-| Orchestrator and the four agents | Planned |
-| Local model integration (Ollama) | Planned |
+| Database, JWT login, role checks, hash-chained audit log with verification | Done |
+| Registration with admin approval (registration page, approval screen, endpoints) | Done. Approval and rejection emails are not sent yet |
+| Orchestrator and arbitration rules, three-way match, vouchers with batch hash, dispute emails | Done |
+| Risk detection | Rule-based (duplicates, blacklist, outliers, new vendors, weekends, round numbers) |
+| Tax compliance | Simplified: a small built-in rate table with clause citation, no clause retrieval |
+| Reports and forecast | P&L, simplified balance sheet, moving-average and linear-trend forecast |
+| Bank reconciliation | Rule-based, CSV statements only |
+| Finance Officer screens: invoices, review queue, reconciliation, reports | Connected to the API |
+| Administrator screens other than Pending Registrations | Interface only, sample data |
+| Auditor portal | Interface only, sample data (the audit endpoints exist) |
+| Password recovery, complaints | Pages exist, backend endpoints not yet built |
+| FinBot, deadlines and notifications, tax annexures, knowledge base management, onboarding wizard | Not started |
 
 ## Roadmap
 
-- [ ] Connect the registration form to the API
+- [x] Registration with administrator approval
+- [ ] Approval and rejection emails (FastAPI-Mail)
+- [ ] Password recovery by emailed reset link
 - [ ] Connect User Management and the administrator overview to live data
-- [ ] Password recovery by emailed reset link, and administrator-assisted reset
-- [ ] Hash-chained audit log with verification endpoint and live auditor screens
-- [ ] Invoice processing pipeline: OCR, extraction, three-way match
-- [ ] Rule-based tax compliance and risk checks, then the orchestrator
-- [ ] Bank statement upload, parsing and reconciliation endpoints
-- [ ] Reports and cash-flow forecasting with a fallback for short histories
+- [ ] Connect the auditor portal to the audit trail and verification endpoints
+- [ ] Tax knowledge base with clause retrieval, annexure export and administrator updates
+- [ ] Deadline calendar, reminders and notification feed
+- [ ] FinBot conversational query module
+- [ ] PDF and scanned bank statements, vendor template library
 - [ ] Containerised deployment with Docker Compose
 
 ## Project information
