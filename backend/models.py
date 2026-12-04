@@ -16,7 +16,7 @@ class User(Base):
     email: Mapped[str] = mapped_column(String(150), unique=True)
     password_hash: Mapped[str] = mapped_column(String(100))
     role: Mapped[str] = mapped_column(String(30))  # finance_officer | administrator | auditor
-    status: Mapped[str] = mapped_column(String(20), default="active")  # active | blocked
+    status: Mapped[str] = mapped_column(String(20), default="active")  # pending | active | rejected | blocked
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
 
 

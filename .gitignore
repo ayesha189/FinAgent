@@ -10,3 +10,6 @@ finagent.db*
 .venv/
 __pycache__/
 *.pyc
+# evaluation data and trained models
+backend/data/
+backend/eval/models/
