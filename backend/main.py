@@ -100,13 +100,14 @@ def login(body: LoginIn, db: Session = Depends(get_db)):
     audit.log(db, user.id, "login", "user", user.id)
     return {"access_token": create_token(user), "token_type": "bearer", "role": user.role, "name": user.name}
 
+
 class RegisterIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: str = Field(min_length=2, max_length=100)
     email: str = Field(max_length=150)
     password: str = Field(min_length=8, max_length=72)
     role: Literal["finance_officer", "auditor"]
-    
+
 EMAIL_PATTERN = re.compile(r"^[a-z0-9._%+-]+@[a-z0-9-]+(\.[a-z0-9-]+)*\.[a-z]{2,}$")
 NTN_PATTERN = re.compile(r"^[0-9-]{7,15}$")
 
@@ -189,6 +190,7 @@ def password_reset_complete(b: ResetCompleteIn, db: Session = Depends(get_db)):
     audit.log(db, user.id, "password_reset_completed", "user", user.id, "password changed via reset link")
     return {"ok": True}
 
+
 @app.get("/auth/me")
 def me(user: User = Depends(current_user)):
     return {"id": user.id, "name": user.name, "email": user.email, "role": user.role}
@@ -231,6 +233,14 @@ def patch_user(uid: int, b: UserPatch, db: Session = Depends(get_db), u: User = 
     t = db.get(User, uid)
     if not t:
         raise HTTPException(404, "User not found")
+    if b.role is not None and b.role not in (FO, ADMIN, AUDITOR):
+        raise HTTPException(400, "role must be finance_officer, administrator or auditor")
+    if b.status is not None and b.status not in ("active", "blocked", "pending", "rejected"):
+        raise HTTPException(400, "status must be active, blocked, pending or rejected")
+    removes_admin = t.role == ADMIN and t.status == "active" and (
+        (b.status is not None and b.status != "active") or (b.role is not None and b.role != ADMIN))
+    if removes_admin and db.query(User).filter(User.role == ADMIN, User.status == "active").count() <= 1:
+        raise HTTPException(409, "Cannot remove the last active administrator")
     for f in ("name", "role", "status"):
         if getattr(b, f) is not None:
             setattr(t, f, getattr(b, f))
@@ -252,7 +262,7 @@ def pending_registrations(db: Session = Depends(get_db), u: User = Depends(requi
     users = db.query(User).filter(User.status == "pending").order_by(User.id).all()
     return [{"user_id": x.id, "name": x.name, "email": x.email, "role": x.role,
              "created_at": x.created_at} for x in users]
-    
+
 def _mail_conf():
     return ConnectionConfig(
         MAIL_USERNAME=os.getenv("MAIL_USERNAME", ""),
@@ -305,7 +315,7 @@ async def send_admin_notice_email(admin_emails: list, name: str, email: str, rol
             f"Review it here: {link}\n\n"
             f"Regards,\nFinAgent System")
     await _send_mail(admin_emails, subject, body)
-        
+
 @app.patch("/admin/registrations/{uid}")
 def decide_registration(uid: int, b: DecisionBody, background: BackgroundTasks,
                         db: Session = Depends(get_db),
@@ -325,6 +335,7 @@ def decide_registration(uid: int, b: DecisionBody, background: BackgroundTasks,
     audit.log(db, u.id, f"registration_{b.decision}", "user", uid, detail)
     background.add_task(send_decision_email, t.email, t.name, b.decision, t.role, reason)
     return {"user_id": uid, "status": t.status}
+
 
 @app.get("/admin/settings")
 def read_settings(db: Session = Depends(get_db), u: User = Depends(require(ADMIN, FO))):
