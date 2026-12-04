@@ -7,7 +7,6 @@ import {
   Shield,
   TrendingUp,
   Zap,
-  Info,
   ArrowRight,
   ChevronDown,
   ShieldAlert
@@ -59,7 +58,6 @@ export default function RegistrationPage() {
 
     const fail = (text: string) => setMessage({ type: 'error', text });
 
-    if (!form.role) return fail('Please select your role from the list.');
     const nameProblem = validateName(form.fullName);
     if (nameProblem) return fail(nameProblem);
     const emailProblem = validateEmail(form.email);
@@ -69,6 +67,7 @@ export default function RegistrationPage() {
     if (form.password !== form.confirmPassword) {
       return fail('Passwords do not match. Please re-enter matching passwords.');
     }
+    if (!form.role) return fail('Please select your role from the list.');
 
     setIsSubmitting(true);
     try {

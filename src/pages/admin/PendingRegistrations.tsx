@@ -49,7 +49,7 @@ const fmt = (d: string) =>
 
 export default function PendingRegistrations() {
   const navigate = useNavigate();
-
+  const isPrimary = store("finagent_is_primary") === "true";
   const [rows, setRows] = useState<RegistrationUser[]>([]);
 
   const [loading, setLoading] = useState(true);
@@ -82,7 +82,7 @@ export default function PendingRegistrations() {
     [navigate]
   );
 
-  const load = useCallback(async () => {
+    const load = useCallback(async () => {
     setLoading(true);
     setError("");
     try {
@@ -113,11 +113,11 @@ export default function PendingRegistrations() {
   }, [toast]);
 
   const handleLogout = () => {
-    localStorage.removeItem("finagent_token");
-    localStorage.removeItem("finagent_role");
-    localStorage.removeItem("finagent_name");
-    localStorage.removeItem("finagent_is_primary");
-    navigate("/login");
+    ["finagent_token", "finagent_role", "finagent_name", "finagent_is_primary"].forEach((k) => {
+      localStorage.removeItem(k);
+      sessionStorage.removeItem(k);
+    });
+    navigate("/login", { replace: true });
   };
 
   const decide = async (u: RegistrationUser, decision: "approve" | "reject") => {
@@ -144,7 +144,7 @@ export default function PendingRegistrations() {
       });
     } catch (e: unknown) {
       const err = e as Error;
-      if (err.message !== "auth") setToast({ ok: false, text: err.message });
+      if (err.message !== "auth") setToast({ ok: false, text: `Could not ${decision} ${u.name}: ${err.message}` });
     } finally {
       setBusy(null);
       setConfirmReject(null);
@@ -204,7 +204,7 @@ export default function PendingRegistrations() {
               Finance Officer View →
             </Link>
             <span className="text-xs px-2.5 py-1 bg-amber-100 border border-amber-300 text-amber-900 rounded-md font-semibold">
-              Primary Administrator
+              {isPrimary ? "Primary Administrator" : "Administrator"}
             </span>
             <button
               onClick={handleLogout}
