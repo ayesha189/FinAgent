@@ -1,11 +1,11 @@
-import os, json, re, hashlib, secrets
+import os, re, json, hashlib, secrets
 from datetime import date, datetime, timedelta
 from contextlib import asynccontextmanager
 from typing import Optional, Literal
 from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 from fastapi_mail import FastMail, MessageSchema, ConnectionConfig, MessageType
@@ -100,25 +100,62 @@ def login(body: LoginIn, db: Session = Depends(get_db)):
     audit.log(db, user.id, "login", "user", user.id)
     return {"access_token": create_token(user), "token_type": "bearer", "role": user.role, "name": user.name}
 
+# Plain ASCII emails only: no emojis, spaces or look-alike characters.
+EMAIL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._%+-]{0,62}[A-Za-z0-9])?@"
+                      r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*"
+                      r"\.[A-Za-z]{2,}$")
+
+
+def valid_email(v: str) -> str:
+    v = (v or "").strip().lower()
+    if len(v) > 150 or ".." in v or not EMAIL_RE.fullmatch(v):
+        raise ValueError("Please enter a valid email address (letters, numbers and . _ % + - only)")
+    return v
+
+
+def valid_name(v: str) -> str:
+    v = " ".join((v or "").split())
+    if len(v) < 2 or len(v) > 100:
+        raise ValueError("Name must be between 2 and 100 characters")
+    if not v[0].isalpha() or any(not (c.isalpha() or c in " .'-") for c in v):
+        raise ValueError("Name can contain only letters, spaces and . ' -")
+    return v
+
 
 class RegisterIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    name: str = Field(min_length=2, max_length=100)
-    email: str = Field(max_length=150)
-    password: str = Field(min_length=8, max_length=72)
-    role: Literal["finance_officer", "auditor"]
+    name: str
+    email: str
+    password: str = Field(min_length=8)
+    role: Literal["finance_officer", "auditor"]   # administrators are created only by an admin
+
+    @field_validator("name")
+    @classmethod
+    def _name(cls, v):
+        return valid_name(v)
+
+    @field_validator("email")
+    @classmethod
+    def _email(cls, v):
+        return valid_email(v)
+
+    @field_validator("password")
+    @classmethod
+    def _password(cls, v):
+        if len(v.encode()) > 72:
+            raise ValueError("Password is too long (72 bytes at most)")
+        if not v.strip():
+            raise ValueError("Password cannot be blank")
+        return v
 
 EMAIL_PATTERN = re.compile(r"^[a-z0-9._%+-]+@[a-z0-9-]+(\.[a-z0-9-]+)*\.[a-z]{2,}$")
 NTN_PATTERN = re.compile(r"^[0-9-]{7,15}$")
 
 @app.post("/auth/register", status_code=201)
 def register(b: RegisterIn, background: BackgroundTasks, db: Session = Depends(get_db)):
-    email = b.email.strip().lower()
-    if len(email) > 254 or not EMAIL_PATTERN.match(email):
-        raise HTTPException(422, "Please enter a valid email address")
-    if db.query(User).filter(User.email == email).first():
+    if db.query(User).filter(User.email == b.email).first():
         raise HTTPException(409, "An account with this email already exists")
-    nu = User(name=b.name.strip(), email=email, password_hash=hash_password(b.password),
+    nu = User(name=b.name, email=b.email, password_hash=hash_password(b.password),
               role=b.role, status="pending")
     db.add(nu)
     db.commit()
@@ -261,7 +298,7 @@ class DecisionBody(BaseModel):
 def pending_registrations(db: Session = Depends(get_db), u: User = Depends(require(ADMIN))):
     users = db.query(User).filter(User.status == "pending").order_by(User.id).all()
     return [{"user_id": x.id, "name": x.name, "email": x.email, "role": x.role,
-             "created_at": x.created_at} for x in users]
+             "created_at": x.created_at.isoformat() + "Z"} for x in users]
 
 def _mail_conf():
     return ConnectionConfig(
