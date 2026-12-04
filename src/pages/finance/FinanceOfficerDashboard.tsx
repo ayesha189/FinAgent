@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { LiveInvoice, LiveReview, LiveReconcile, LiveReports } from './LivePages';
+import { LiveInvoice, LiveReview, LiveReconcile, LiveReports, DueSoonPanel } from './LivePages';
 import { api, money } from '../../utils/api';
 import './FinanceOfficerDashboard.css';
 import systemLogo from '../../assets/images/finagent_system_logo.jpg';
@@ -76,6 +76,7 @@ function Action({
 
 const STATUS_INFO: Record<string, { label: string; tone: Tone }> = {
   approved: { label: 'Approved', tone: 'success' },
+  paid: { label: 'Paid', tone: 'success' },
   pending_review: { label: 'Needs review', tone: 'warning' },
   stuck: { label: 'Stuck', tone: 'warning' },
   blocked: { label: 'Blocked', tone: 'warning' },
@@ -309,7 +310,7 @@ function OverviewPage({ goTo, counts }: { goTo: (tab: string) => void; counts: C
       .finally(() => setLoading(false));
   }, []);
 
-  const approved = invoices.filter((i) => i.processing_status === 'approved');
+    const approved = invoices.filter((i) => ['approved', 'paid'].includes(i.processing_status));
   const approvedTotal = approved.reduce((sum, i) => sum + (i.total_amount ?? 0), 0);
   const attention = counts.review + counts.stuck;
   const today = new Date().toLocaleDateString('en-GB', {
@@ -362,6 +363,8 @@ function OverviewPage({ goTo, counts }: { goTo: (tab: string) => void; counts: C
           <p>{money(approvedTotal)} in total</p>
         </div>
       </section>
+
+      <DueSoonPanel />
 
       <section className="panel transactions">
         <div className="panel-heading">
@@ -417,7 +420,7 @@ export default function FinanceOfficerDashboard() {
   const [counts, setCounts] = useState<Counts>({ review: 0, stuck: 0 });
   const userName = getUserName();
 
-  useEffect(() => {
+    useEffect(() => {
     async function loadCounts() {
       try {
         const [review, stuck] = await Promise.all([
@@ -430,6 +433,12 @@ export default function FinanceOfficerDashboard() {
       }
     }
     loadCounts();
+    window.addEventListener('review-changed', loadCounts);
+    const t = setInterval(loadCounts, 30000);
+    return () => {
+      window.removeEventListener('review-changed', loadCounts);
+      clearInterval(t);
+    };
   }, [activeTab]);
 
   const title = useMemo(

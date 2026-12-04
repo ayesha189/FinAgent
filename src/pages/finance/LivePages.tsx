@@ -25,7 +25,7 @@ const ErrorBox = ({ text }: { text: string | null }) =>
     ) : null;
 const msg = (e: unknown) => (e instanceof Error ? e.message : 'Something went wrong');
 const toneOf = (s: string): Tone =>
-    ['approved', 'matched', 'compliant', 'none'].includes(s) ? 'success'
+    ['approved', 'paid', 'matched', 'compliant', 'none'].includes(s) ? 'success'
         : ['blocked', 'rejected', 'non_compliant', 'hard', 'mismatch', 'amount_mismatch'].includes(s) ? 'warning'
             : 'info';
 
@@ -54,6 +54,16 @@ export function LiveInvoice() {
 
     async function onFile(file: File) {
         reset();
+        // CHANGED (1/3): client-side extension and size check before uploading
+        const ext = file.name.toLowerCase().match(/\.[^.]+$/)?.[0] ?? '';
+        if (!['.pdf', '.png', '.jpg', '.jpeg', '.txt', '.eml'].includes(ext)) {
+            setError('Only PDF, PNG, JPG, TXT or EML files are allowed.');
+            return;
+        }
+        if (file.size > 10 * 1024 * 1024) {
+            setError('File is too large. Maximum size is 10 MB.');
+            return;
+        }
         setBusy('Reading the document and extracting fields...');
         try {
             const fd = new FormData();
@@ -101,6 +111,7 @@ export function LiveInvoice() {
             }
             setBusy('Running match, tax and risk checks (the local AI writes the explanations, this can take a minute)...');
             setResult(await api(`/invoices/${up.invoice_id}/process`, { method: 'POST' }));
+            window.dispatchEvent(new Event('review-changed'));
         } catch (e) { setError(msg(e)); }
         setBusy(null);
     }
@@ -117,7 +128,8 @@ export function LiveInvoice() {
                 </div>
             </section>
 
-            <input ref={fileRef} type="file" accept=".pdf,.png,.jpg,.jpeg,.txt" style={{ display: 'none' }}
+            {/* CHANGED (2/3): accept now includes .eml */}
+            <input ref={fileRef} type="file" accept=".pdf,.png,.jpg,.jpeg,.txt,.eml" style={{ display: 'none' }}
                 onChange={(e) => { const f = e.target.files?.[0]; if (f) onFile(f); e.target.value = ''; }} />
 
             <ErrorBox text={error} />
@@ -132,7 +144,8 @@ export function LiveInvoice() {
             {!up && !busy && (
                 <button className="upload-zone" type="button" onClick={() => fileRef.current?.click()}>
                     <strong>Choose an invoice file</strong>
-                    <p>PDF, PNG, JPG or TXT</p>
+                    {/* CHANGED (3/3): label shows EML and the size limit */}
+                    <p>PDF, PNG, JPG, TXT or EML (max 10 MB)</p>
                     <span className="action action-primary">Browse files from computer</span>
                 </button>
             )}
@@ -262,7 +275,7 @@ export function LiveReview() {
     const cur = items[sel];
 
     // R6_timeout means at least one agent failed; a failed agent has no result (null).
-       const failedAgents = cur && cur.decision?.rule_applied === 'R6_timeout'
+    const failedAgents = cur && cur.decision?.rule_applied === 'R6_timeout'
         ? (/did not respond:\s*([a-z, ]+)/i.exec(cur.decision?.reason ?? '')?.[1]?.trim().replace(/\.$/, '') || 'unknown')
         : '';
 
@@ -271,6 +284,7 @@ export function LiveReview() {
         try {
             const r = await api(`/invoices/${id}/process`, { method: 'POST' });
             setRetryMsg(`Invoice #${id}: ${r.status}. ${r.reason ?? ''}`);
+            window.dispatchEvent(new Event('review-changed'));
             await load();
         } catch (e) { setError(msg(e)); }
         setRetryingId(null);
@@ -284,6 +298,7 @@ export function LiveReview() {
                 method: 'POST', json: decision === 'reject' ? { decision, reason: reason.trim() } : { decision },
             });
             setDone(r); setRejecting(false); setReason('');
+            window.dispatchEvent(new Event('review-changed'));
             await load();
         } catch (e) { setError(msg(e)); }
         setBusy(false);
@@ -292,7 +307,10 @@ export function LiveReview() {
     return (
         <div className="page page-enter">
             <section className="opening compact-opening">
-                <div><p className="date">{items.length} open items</p><h2>Review queue</h2></div>
+                <div>
+                    <p className="date">{items.length} open items</p>
+                    <p>Invoices that need your decision before payment.</p>
+                </div>
                 <Btn kind="quiet" onClick={load}>Refresh</Btn>
             </section>
 
@@ -311,13 +329,13 @@ export function LiveReview() {
                         <div><span className="eyebrow">Needs attention</span><h3>Stuck invoices ({stuck.length})</h3></div>
                         <Badge tone="warning">An agent failed</Badge>
                     </div>
-                    <p style={{ fontSize: 12.5, margin: '0 0 10px' }}>
+                    <p style={{ fontSize: 12.5, margin: 0, padding: '0 30px 12px' }}>
                         These invoices could not finish processing. Press Retry. If it fails again, the invoice moves to the review queue below.
                     </p>
                     {stuck.map((it) => (
                         <div key={it.id} style={{
                             display: 'flex', justifyContent: 'space-between', alignItems: 'center',
-                            gap: 12, padding: '8px 0', borderTop: '1px solid var(--line)'
+                            gap: 12, padding: '10px 30px', borderTop: '1px solid var(--line)'
                         }}>
                             <span style={{ fontSize: 13 }}>
                                 <strong>{it.vendor_name ?? 'Unknown supplier'}</strong>{' '}
@@ -348,7 +366,7 @@ export function LiveReview() {
             )}
 
             {loading ? <p>Loading...</p> : items.length === 0 ? (
-                <div className="panel"><p style={{ margin: 0 }}>Nothing is waiting for review.</p></div>
+                <div className="panel"><p style={{ margin: 0, padding: '18px 30px', fontSize: 13 }}>Nothing is waiting for review.</p></div>
             ) : (
                 <section className="review-layout">
                     <div className="review-list">
@@ -664,5 +682,61 @@ export function LiveReports() {
                 </>
             )}
         </div>
+    );
+}
+
+// 5) Due soon / overdue panel (GET /invoices/due-soon)
+export function DueSoonPanel() {
+    const [items, setItems] = useState<any[]>([]);
+    const [loading, setLoading] = useState(true);
+    const [error, setError] = useState<string | null>(null);
+
+    async function load() {
+        try { setItems(await api('/invoices/due-soon?days=7')); setError(null); }
+        catch (e) { setError(msg(e)); }
+        setLoading(false);
+    }
+    useEffect(() => { load(); }, []);
+
+    const overdueCount = items.filter((i) => i.overdue).length;
+
+    return (
+        <section className="panel transactions" style={{ marginBottom: 16 }}>
+            <div className="panel-heading">
+                <div><span className="eyebrow">Payments</span><h3>Due soon and overdue</h3></div>
+                {overdueCount > 0
+                    ? <Badge tone="warning">{overdueCount} overdue</Badge>
+                    : <Badge tone="success">None overdue</Badge>}
+            </div>
+            {error && <div style={{ padding: '0 30px' }}><ErrorBox text={error} /></div>}
+            {loading ? <p style={{ margin: 0, padding: '16px 30px' }}>Loading...</p> : items.length === 0 ? (
+                <p style={{ margin: 0, padding: '16px 30px', fontSize: 12.5 }}>
+                    No invoices are due in the next 7 days.</p>
+            ) : (
+                <div className="table">
+                    <div className="table-row table-head">
+                        <span>Supplier</span>
+                        <span>Reference</span>
+                        <span>Due</span>
+                        <span>Status</span>
+                        <span>Amount</span>
+                    </div>
+                    {items.map((it) => (
+                        <div key={it.id} className="table-row">
+                            <strong>{it.vendor_name ?? 'Unknown supplier'}</strong>
+                            <span>{it.invoice_number ?? `#${it.id}`}</span>
+                            <span>{it.due_date ?? '-'}</span>
+                            <span>
+                                <Badge tone={it.overdue ? 'warning' : 'info'}>
+                                    {it.overdue ? `${Math.abs(it.days_left)} day(s) overdue`
+                                        : it.days_left === 0 ? 'Due today' : `Due in ${it.days_left} day(s)`}
+                                </Badge>
+                            </span>
+                            <strong>{it.total_amount == null ? '-' : money(it.total_amount)}</strong>
+                        </div>
+                    ))}
+                </div>
+            )}
+        </section>
     );
 }
