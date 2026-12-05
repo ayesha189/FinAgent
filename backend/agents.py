@@ -104,27 +104,93 @@ def regex_fields(text: str):
     return f, confidence
 
 
-FIELD_KEYS = ["invoice_number", "vendor_name", "invoice_date", "total_amount", "tax_amount", "po_number"]
+FIELD_KEYS = ["invoice_number", "vendor_name", "invoice_date", "due_date",
+              "total_amount", "tax_amount", "po_number"]
+# If any of these is missing after regex, the local LLM is asked. due_date and po_number are optional.
+MUST_HAVE = ["invoice_number", "vendor_name", "invoice_date", "total_amount", "tax_amount"]
+
+
+def regex_fields(text: str):
+    """Fast deterministic pass (used first, like a template)."""
+    def find(pattern, flags=re.I):
+        m = re.findall(pattern, text, flags)
+        return m[-1].strip() if m else None
+
+    date_pat = r"(\d{4}-\d{2}-\d{2}|\d{1,2}[/-]\d{1,2}[/-]\d{4})"
+    f = {
+        "invoice_number": find(r"invoice\s*(?:no\.?|number|#)\s*[:\-]?\s*([A-Za-z0-9][A-Za-z0-9\-/]*)"),
+        "vendor_name": find(r"(?:vendor|supplier|from)\s*[:\-]\s*([^\n]+)"),
+        "invoice_date": parse_date(find(r"(?<!due )date\s*[:\-]\s*" + date_pat) or ""),
+        "due_date": parse_date(find(r"due\s*date\s*[:\-]\s*" + date_pat) or ""),
+        "total_amount": _num(find(r"(?<!sub)total(?:\s*amount|\s*due)?\s*(?:\(?pkr\)?|rs\.?)?\s*[:\-]?\s*([\d,]+(?:\.\d+)?)") or ""),
+        "tax_amount": _num(find(r"(?:sales\s*tax|gst|pra|tax)(?:\s*\(?\d+%\)?)?\s*[:\-]?\s*(?:pkr|rs\.?)?\s*([\d,]+(?:\.\d+)?)") or ""),
+        "po_number": find(r"(?:\bPO|Purchase Order)\s*(?:No\.?|Number|#)?\s*[:\-]\s*([A-Za-z0-9][A-Za-z0-9\-/]*)", 0),
+    }
+    f["category"] = "services" if re.search(r"service", text, re.I) else "goods"  # rule-based class
+    confidence = round(sum(1 for k in FIELD_KEYS if f[k] is not None) / len(FIELD_KEYS), 2)
+    return f, confidence
+
+
+def _sane(f: dict) -> dict:
+    """Throw away values that are clearly wrong (set to None) so they count as missing."""
+    today = date.today()
+
+    v = f.get("vendor_name")
+    if v is not None:
+        v = str(v).strip()
+        f["vendor_name"] = None if (len(v) < 2 or len(v) > 120 or re.fullmatch(r"[\d\s,./-]+", v)) else v
+
+    n = f.get("invoice_number")
+    if n is not None:
+        n = str(n).strip()
+        f["invoice_number"] = None if (not 1 <= len(n) <= 40 or re.search(r"\s", n)) else n
+
+    po = f.get("po_number")
+    if po is not None:
+        po = str(po).strip()
+        f["po_number"] = None if (not 1 <= len(po) <= 40 or re.search(r"\s", po)) else po
+
+    t = f.get("total_amount")
+    if t is not None and not (0 < t < 1e10):
+        f["total_amount"] = None
+
+    x = f.get("tax_amount")
+    if x is not None and (x < 0 or x >= 1e10 or (f.get("total_amount") is not None and x >= f["total_amount"])):
+        f["tax_amount"] = None
+
+    for k in ("invoice_date", "due_date"):
+        d = f.get(k)
+        if d is not None and not (2000 <= d.year <= today.year + 1):
+            f[k] = None
+    if f.get("invoice_date") and f.get("due_date") and f["due_date"] < f["invoice_date"]:
+        f["due_date"] = None
+    return f
 
 
 def extract_fields(text: str):
-    """Step 2: structure the fields. Regex first, then the local LLM fills what is still missing."""
+    """Step 2: regex first. The local LLM is called ONLY if a must-have field is still missing."""
     f, _ = regex_fields(text)
-    ai = llm("Extract invoice fields from the text below. Reply ONLY with JSON using keys: vendor_name, "
-             "invoice_number, invoice_date (YYYY-MM-DD), due_date (YYYY-MM-DD), total_amount (number), "
-             "tax_amount (number), po_number. Use null if a field is not present.\n\nTEXT:\n" + text[:4000],
-             as_json=True)
-    llm_used = isinstance(ai, dict)
-    if llm_used:
-        for k in ("vendor_name", "invoice_number", "po_number"):
-            if f.get(k) is None and ai.get(k) not in (None, "", "null"):
-                f[k] = str(ai[k]).strip()
-        for k in ("total_amount", "tax_amount"):
-            if f.get(k) is None and ai.get(k) not in (None, "", "null"):
-                f[k] = _num(ai[k])
-        for k in ("invoice_date", "due_date"):
-            if f.get(k) is None and ai.get(k) not in (None, "", "null"):
-                f[k] = parse_date(ai[k])
+    f = _sane(f)
+    llm_used = False
+    if any(f.get(k) is None for k in MUST_HAVE):
+        ask = [k for k in FIELD_KEYS if f.get(k) is None]   # ask only for what is missing
+        ai = llm("Extract these invoice fields from the text below: " + ", ".join(ask) +
+                 ". Dates must be YYYY-MM-DD, amounts must be plain numbers. Reply ONLY with JSON "
+                 "using exactly those keys. Use null if a field is not present.\n\nTEXT:\n" + text[:4000],
+                 as_json=True)
+        llm_used = isinstance(ai, dict)
+        if llm_used:
+            for k in ask:
+                val = ai.get(k)
+                if val in (None, "", "null"):
+                    continue
+                if k in ("total_amount", "tax_amount"):
+                    f[k] = _num(val)
+                elif k in ("invoice_date", "due_date"):
+                    f[k] = parse_date(val)
+                else:
+                    f[k] = str(val).strip()
+            f = _sane(f)
     conf = round(sum(1 for k in FIELD_KEYS if f[k] is not None) / len(FIELD_KEYS), 2)
     return f, conf, llm_used
 
