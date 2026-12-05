@@ -50,23 +50,40 @@ def ollama_status():
 
 
 # ---------------------------------------------------------------- Transaction Processing
-def read_text(filename: str, data: bytes) -> str:
-    """Step 1 of two-step reading: get raw text (PDF text, image OCR if available, txt/eml)."""
+OCR_MIN_CHARS = 30   # a PDF with less text than this is treated as a scan
+
+
+def _ocr_image(img):
+    import pytesseract
+    cmd = os.getenv("TESSERACT_CMD")
+    if cmd:
+        pytesseract.pytesseract.tesseract_cmd = cmd
+    return pytesseract.image_to_string(img)
+
+
+def read_text(filename: str, data: bytes):
+    """Step 1 of two-step reading. Returns (text, ocr_used)."""
     name = filename.lower()
     try:
         if name.endswith(".pdf"):
             from pypdf import PdfReader
-            return "\n".join((p.extract_text() or "") for p in PdfReader(io.BytesIO(data)).pages)
+            txt = "\n".join((p.extract_text() or "") for p in PdfReader(io.BytesIO(data)).pages)
+            if len(txt.strip()) >= OCR_MIN_CHARS:
+                return txt, False                      # real text layer, no OCR needed
+            import pypdfium2 as pdfium                 # scanned PDF: render pages, then OCR
+            pdf = pdfium.PdfDocument(data)
+            parts = [_ocr_image(pdf[i].render(scale=2).to_pil()) for i in range(min(len(pdf), 3))]
+            return "\n".join(parts), True
         if name.endswith((".png", ".jpg", ".jpeg")):
-            import pytesseract
             from PIL import Image
-            return pytesseract.image_to_string(Image.open(io.BytesIO(data)))
-        return data.decode("utf-8", errors="ignore")
+            return _ocr_image(Image.open(io.BytesIO(data))), True
+        return data.decode("utf-8", errors="ignore"), False
     except Exception:
-        return ""  # unreadable -> goes to the manual entry queue
+        return "", False  # unreadable -> goes to the manual entry queue
 
 
 def parse_date(s):
+    # day-first is tried before month-first, so 03/04/2017 is read as 3 April.
     for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%m/%d/%Y"):
         try:
             return datetime.strptime(str(s).strip(), fmt).date()
@@ -74,41 +91,65 @@ def parse_date(s):
             pass
     return None
 
-
 def _num(s):
+    """Handles 1,234.56 / 1.234,56 / 1 095,24 / Rs. 4,500."""
+    s = str(s)
+    m = re.search(r"-?\d[\d\s.,]*", s)      # pehle digit se number shuru
+    if not m:
+        return None
+    s = re.sub(r"\s", "", m.group(0)).rstrip(".,")   # andar ke spaces, aakhri . , hata do
+    if "," in s and "." in s:
+        if s.rfind(",") > s.rfind("."):
+            s = s.replace(".", "").replace(",", ".")
+        else:
+            s = s.replace(",", "")
+    elif "," in s:
+        head, _, tail = s.rpartition(",")
+        s = head.replace(",", "") + "." + tail if len(tail) <= 2 else s.replace(",", "")
     try:
-        return float(str(s).replace(",", ""))
+        return float(s)
     except ValueError:
         return None
-
-
-def regex_fields(text: str):
-    """Fast deterministic pass (used first, like a template)."""
-    def find(pattern, flags=re.I):
-        m = re.findall(pattern, text, flags)
-        return m[-1].strip() if m else None
-
-    date_pat = r"(\d{4}-\d{2}-\d{2}|\d{1,2}[/-]\d{1,2}[/-]\d{4})"
-    f = {
-        "invoice_number": find(r"invoice\s*(?:no\.?|number|#)\s*[:\-]?\s*([A-Za-z0-9][A-Za-z0-9\-/]*)"),
-        "vendor_name": find(r"(?:vendor|supplier|from)\s*[:\-]\s*([^\n]+)"),
-        "invoice_date": parse_date(find(r"(?<!due )date\s*[:\-]\s*" + date_pat) or ""),
-        "due_date": parse_date(find(r"due\s*date\s*[:\-]\s*" + date_pat) or ""),
-        "total_amount": _num(find(r"(?<!sub)total(?:\s*amount|\s*due)?\s*(?:\(?pkr\)?|rs\.?)?\s*[:\-]?\s*([\d,]+(?:\.\d+)?)") or ""),
-        "tax_amount": _num(find(r"(?:sales\s*tax|gst|pra|tax)(?:\s*\(?\d+%\)?)?\s*[:\-]?\s*(?:pkr|rs\.?)?\s*([\d,]+(?:\.\d+)?)") or ""),
-        "po_number": find(r"(?:\bPO|Purchase Order)\s*(?:No\.?|Number|#)?\s*[:\-]\s*([A-Za-z0-9][A-Za-z0-9\-/]*)", 0),
-    }
-    f["category"] = "services" if re.search(r"service", text, re.I) else "goods"  # rule-based class
-    keys = ["invoice_number", "vendor_name", "invoice_date", "total_amount", "tax_amount", "po_number"]
-    confidence = round(sum(1 for k in keys if f[k] is not None) / len(keys), 2)
-    return f, confidence
-
-
 FIELD_KEYS = ["invoice_number", "vendor_name", "invoice_date", "due_date",
               "total_amount", "tax_amount", "po_number"]
 # If any of these is missing after regex, the local LLM is asked. due_date and po_number are optional.
 MUST_HAVE = ["invoice_number", "vendor_name", "invoice_date", "total_amount", "tax_amount"]
 
+# An amount: grouped thousands (space , .) with optional 1-2 digit decimals, or a plain number.
+AMT = r"(\d{1,3}(?:[ \u00a0,.]\d{3})+(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?)"
+
+
+def _total_row(text: str):
+    """Amounts on the last 'Total' line (not Subtotal / Total tax). A summary row such as
+    'Total $ 995,67 $ 99,57 $ 1 095,24' gives [net, tax, gross]."""
+    nums = []
+    for line in text.splitlines():
+        m = re.search(r"(?<!sub)(?<!sub )total", line, re.I)
+        if not m or re.search(r"total\s*(?:sales\s*)?(?:tax|vat|gst)", line, re.I):
+            continue
+        got = [n for n in (_num(a) for a in re.findall(AMT, line[m.end():])) if n is not None]
+        if got:
+            nums = got
+    return nums
+
+_AMT_ANY = re.compile(r"\d{1,3}(?:[ ,.]\d{3})+(?:[.,]\d{1,2})?(?!\d)|\d+(?:[.,]\d{1,2})?(?!\d)")
+
+
+def _find_triple(text: str):
+    """Returns (net, tax, gross) where net + tax == gross and gross is the largest such total."""
+    nums = sorted({n for n in (_num(x) for x in _AMT_ANY.findall(text)) if n and n > 0})
+    best = None
+    for g in reversed(nums):                       # bade total se shuru
+        for t in nums:
+            if t >= g:
+                break
+            n = round(g - t, 2)
+            if n > t and n in nums:                # net tax se bada hota hai
+                best = (n, t, g)
+                break
+        if best:
+            break
+    return best
 
 def regex_fields(text: str):
     """Fast deterministic pass (used first, like a template)."""
@@ -117,82 +158,90 @@ def regex_fields(text: str):
         return m[-1].strip() if m else None
 
     date_pat = r"(\d{4}-\d{2}-\d{2}|\d{1,2}[/-]\d{1,2}[/-]\d{4})"
+    row = _total_row(text)
+    total = row[-1] if row else None
+    tax = _num(find(r"\b(?:sales\s*tax|vat|gst|pra|tax)(?:\s*\(?\d+%\)?)?\s*[:\-]?\s*(?:\$|pkr|rs\.?)?\s*" + AMT) or "")
+    if tax is None and len(row) == 3 and abs(row[0] + row[1] - row[2]) <= 1:
+        tax = row[1]                                   # summary row: net, tax, gross
+    tri = _find_triple(text)
+    if tri:                                            # net + tax = gross mil gaya: sab se bharosemand
+        total, tax = tri[2], tri[1]
+    due = parse_date(find(r"due\s*date\s*[:\-]\s*" + date_pat) or "")
+    inv_date = parse_date(find(r"(?<!due )date(?:\s*of\s*issue)?\s*[:\-]\s*" + date_pat) or "")
+    if inv_date is None:                               # label nahi hai: pehli date jo due date na ho
+        for d in re.findall(date_pat, text):
+            p = parse_date(d)
+            if p and p != due:
+                inv_date = p
+                break
+
     f = {
         "invoice_number": find(r"invoice\s*(?:no\.?|number|#)\s*[:\-]?\s*([A-Za-z0-9][A-Za-z0-9\-/]*)"),
-        "vendor_name": find(r"(?:vendor|supplier|from)\s*[:\-]\s*([^\n]+)"),
-        "invoice_date": parse_date(find(r"(?<!due )date\s*[:\-]\s*" + date_pat) or ""),
-        "due_date": parse_date(find(r"due\s*date\s*[:\-]\s*" + date_pat) or ""),
-        "total_amount": _num(find(r"(?<!sub)total(?:\s*amount|\s*due)?\s*(?:\(?pkr\)?|rs\.?)?\s*[:\-]?\s*([\d,]+(?:\.\d+)?)") or ""),
-        "tax_amount": _num(find(r"(?:sales\s*tax|gst|pra|tax)(?:\s*\(?\d+%\)?)?\s*[:\-]?\s*(?:pkr|rs\.?)?\s*([\d,]+(?:\.\d+)?)") or ""),
+        "vendor_name": find(r"(?:vendor|supplier|seller|from)\s*[:\-]\s*([^\n]+)"),
+        "invoice_date": inv_date,
+        "due_date": due,
+        "total_amount": total,
+        "tax_amount": tax,
         "po_number": find(r"(?:\bPO|Purchase Order)\s*(?:No\.?|Number|#)?\s*[:\-]\s*([A-Za-z0-9][A-Za-z0-9\-/]*)", 0),
     }
     f["category"] = "services" if re.search(r"service", text, re.I) else "goods"  # rule-based class
-    confidence = round(sum(1 for k in FIELD_KEYS if f[k] is not None) / len(FIELD_KEYS), 2)
+    f = _sane(f, text)                                 # galat match ko yahin pakdo
+    keys = [k for k in FIELD_KEYS if k != "due_date"]  # due_date optional hai
+    confidence = round(sum(1 for k in keys if f[k] is not None) / len(keys), 2)
     return f, confidence
 
 
-def _sane(f: dict) -> dict:
-    """Throw away values that are clearly wrong (set to None) so they count as missing."""
-    today = date.today()
-
-    v = f.get("vendor_name")
-    if v is not None:
-        v = str(v).strip()
-        f["vendor_name"] = None if (len(v) < 2 or len(v) > 120 or re.fullmatch(r"[\d\s,./-]+", v)) else v
-
-    n = f.get("invoice_number")
-    if n is not None:
-        n = str(n).strip()
-        f["invoice_number"] = None if (not 1 <= len(n) <= 40 or re.search(r"\s", n)) else n
-
-    po = f.get("po_number")
-    if po is not None:
-        po = str(po).strip()
-        f["po_number"] = None if (not 1 <= len(po) <= 40 or re.search(r"\s", po)) else po
-
-    t = f.get("total_amount")
-    if t is not None and not (0 < t < 1e10):
-        f["total_amount"] = None
-
-    x = f.get("tax_amount")
-    if x is not None and (x < 0 or x >= 1e10 or (f.get("total_amount") is not None and x >= f["total_amount"])):
+def _sane(f: dict, text: str = "") -> dict:
+    """Galat extraction ko 'complete' maan lene se bachao."""
+    t, tax = f.get("total_amount"), f.get("tax_amount")
+    if t is not None and t <= 0:
+        f["total_amount"] = t = None
+    if tax is not None and (tax < 0 or (t and tax >= t)):
         f["tax_amount"] = None
-
-    for k in ("invoice_date", "due_date"):
-        d = f.get(k)
-        if d is not None and not (2000 <= d.year <= today.year + 1):
-            f[k] = None
     if f.get("invoice_date") and f.get("due_date") and f["due_date"] < f["invoice_date"]:
         f["due_date"] = None
+    # Agar total + tax text mein kisi number ke barabar hai, to asal total wohi hai (net ko total samajh liya gaya tha)
+    t, tax = f.get("total_amount"), f.get("tax_amount")
+    if t and tax and text:
+        nums = {round(n, 2) for n in (_num(x) for x in re.findall(r"\d[\d\s.,]*\d", text)) if n}
+        if round(t + tax, 2) in nums:
+            f["total_amount"] = round(t + tax, 2)
     return f
+
+REQUIRED_KEYS = ["invoice_number", "vendor_name", "invoice_date", "total_amount"]
 
 
 def extract_fields(text: str):
-    """Step 2: regex first. The local LLM is called ONLY if a must-have field is still missing."""
-    f, _ = regex_fields(text)
-    f = _sane(f)
-    llm_used = False
-    if any(f.get(k) is None for k in MUST_HAVE):
-        ask = [k for k in FIELD_KEYS if f.get(k) is None]   # ask only for what is missing
-        ai = llm("Extract these invoice fields from the text below: " + ", ".join(ask) +
-                 ". Dates must be YYYY-MM-DD, amounts must be plain numbers. Reply ONLY with JSON "
-                 "using exactly those keys. Use null if a field is not present.\n\nTEXT:\n" + text[:4000],
-                 as_json=True)
-        llm_used = isinstance(ai, dict)
-        if llm_used:
-            for k in ask:
-                val = ai.get(k)
-                if val in (None, "", "null"):
-                    continue
-                if k in ("total_amount", "tax_amount"):
-                    f[k] = _num(val)
-                elif k in ("invoice_date", "due_date"):
-                    f[k] = parse_date(val)
-                else:
-                    f[k] = str(val).strip()
-            f = _sane(f)
-    conf = round(sum(1 for k in FIELD_KEYS if f[k] is not None) / len(FIELD_KEYS), 2)
-    return f, conf, llm_used
+    """Regex first. The local LLM is called ONLY if a required field is still missing.
+    Returns (fields, confidence, llm_used, method)."""
+    f, conf = regex_fields(text)
+    if not text.strip():
+        return f, 0.0, False, "none"
+
+    missing = [k for k in REQUIRED_KEYS if f.get(k) is None]
+    if not missing:
+        return f, conf, False, "regex"             # sab mil gaya: Ollama skip
+
+    ai = llm("Extract invoice fields from the text below. Reply ONLY with JSON using keys: vendor_name, "
+             "invoice_number, invoice_date (YYYY-MM-DD), due_date (YYYY-MM-DD), total_amount (number), "
+             "tax_amount (number), po_number. Use null if a field is not present.\n\nTEXT:\n" + text[:4000],
+             as_json=True)
+    if not isinstance(ai, dict):
+        return f, conf, False, "regex"             # Ollama band: regex ka result hi
+
+    for k in ("vendor_name", "invoice_number", "po_number"):
+        if f.get(k) is None and ai.get(k) not in (None, "", "null"):
+            f[k] = str(ai[k]).strip()
+    for k in ("total_amount", "tax_amount"):
+        if f.get(k) is None and ai.get(k) not in (None, "", "null"):
+            f[k] = _num(ai[k])
+    for k in ("invoice_date", "due_date"):
+        if f.get(k) is None and ai.get(k) not in (None, "", "null"):
+            f[k] = parse_date(ai[k])
+    f = _sane(f, text)
+    keys = [k for k in FIELD_KEYS if k != "due_date"]
+    conf = round(sum(1 for k in keys if f.get(k) is not None) / len(keys), 2)
+    return f, conf, True, "regex+llm"
 
 
 def three_way_match(inv: dict, po: dict | None, grn: dict | None, tol: float = 1.0) -> dict:
@@ -271,6 +320,7 @@ def reconcile(bank_rows, ledger_rows):
             out.append({"bank_index": None, "payment_id": l["id"], "status": "unmatched_ledger",
                         "discrepancy": -l["amount"]})
     return out
+
 
 def draft_dispute(vendor, invoice_no, ledger_amount, bank_amount, to="", max_len=700):
     diff = round(bank_amount - ledger_amount, 2)
@@ -364,7 +414,7 @@ def run_agents(inv, po, grn, risk_ctx, timeout=180):
 
 
 def arbitrate(res, stuck, amount, approval_limit):
-    """Fixed priority table from SRS Table 14. R4a/R4b are the extra safety gates."""
+    """Fixed priority table from SRS Table 8. R4a/R4b are the extra safety gates."""
     if stuck:
         return "R6_timeout", "stuck", f"Agent(s) did not respond: {', '.join(stuck)}."
     risk, tax, match = res["risk"], res["tax"], res["match"]

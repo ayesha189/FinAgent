@@ -10,6 +10,7 @@ from sqlalchemy import func, text
 from sqlalchemy.orm import Session
 from fastapi_mail import FastMail, MessageSchema, ConnectionConfig, MessageType
 import audit
+import uuid
 import uploads
 import agents
 from database import Base, engine, get_db, SessionLocal
@@ -540,28 +541,49 @@ REQUIRED = ("vendor_name", "invoice_number", "total_amount")
 def invoice_ready(inv):
     return all(getattr(inv, k) not in (None, "") for k in REQUIRED)
 
+ALLOWED_EXT = {".pdf", ".png", ".jpg", ".jpeg", ".txt", ".eml"}
+MAX_BYTES = 10 * 1024 * 1024
+MAGIC = {".pdf": b"%PDF", ".png": b"\x89PNG", ".jpg": b"\xff\xd8", ".jpeg": b"\xff\xd8"}
+
+
+async def read_validated(file: UploadFile):
+    ext = os.path.splitext(file.filename or "")[1].lower()
+    if ext not in ALLOWED_EXT:
+        raise HTTPException(400, f"File type '{ext or 'unknown'}' not allowed. Use: {', '.join(sorted(ALLOWED_EXT))}")
+    data = bytearray()
+    while chunk := await file.read(1024 * 1024):
+        data.extend(chunk)
+        if len(data) > MAX_BYTES:
+            raise HTTPException(413, "File is larger than 10 MB")
+    if not data:
+        raise HTTPException(400, "Empty file")
+    if ext in MAGIC and not data.startswith(MAGIC[ext]):
+        raise HTTPException(400, "File content does not match its extension")
+    return bytes(data), ext
 
 @app.post("/invoices/upload")
 async def upload_invoice(file: UploadFile = File(...), db: Session = Depends(get_db),
                          u: User = Depends(require(FO))):
-    try:
-        data, ext = await uploads.read_upload(file)
-    except HTTPException as e:
-        audit.log(db, u.id, "upload_rejected", "invoice", None,
-                  f"file={uploads.clean_name(file.filename)}, reason={e.detail}")
-        raise
-    path = uploads.safe_path(ext)
+    data, ext = await read_validated(file)
+    os.makedirs("uploads", exist_ok=True)
+    path = os.path.join("uploads", f"{uuid.uuid4().hex}{ext}")   # user ka naam disk par nahi
     with open(path, "wb") as fh:
         fh.write(data)
-    fields, conf, llm_used = agents.extract_fields(agents.read_text(path, data))
+    doc_text, ocr = agents.read_text(path, data)
+    fields, conf, llm_used, method = agents.extract_fields(doc_text)
+    if ocr:
+        conf = round(conf * 0.9, 2)
     inv = Invoice(**fields, confidence_score=conf, document_path=path, created_by=u.id)
     if fields["vendor_name"]:
         inv.vendor_id = get_or_create_vendor(db, fields["vendor_name"]).id
     ok = invoice_ready(inv) and conf >= get_settings(db)["ocr_confidence_min"]
     inv.processing_status = "extracted" if ok else "manual_queue"
     db.add(inv); db.commit()
-    audit.log(db, u.id, "upload_invoice", "invoice", inv.id, f"confidence={conf}, status={inv.processing_status}")
-    return {"invoice_id": inv.id, "status": inv.processing_status, "confidence": conf, "llm_used": llm_used, "fields": fields}
+    audit.log(db, u.id, "upload_invoice", "invoice", inv.id,
+              f"file={os.path.basename(file.filename or '')}, method={method}, ocr={ocr}, "
+              f"confidence={conf}, status={inv.processing_status}")
+    return {"invoice_id": inv.id, "status": inv.processing_status, "confidence": conf,
+            "llm_used": llm_used, "method": method, "ocr_used": ocr, "fields": fields}
 
 
 @app.put("/invoices/{iid}/fields")
@@ -785,12 +807,12 @@ async def reconcile_upload(file: UploadFile = File(...), db: Session = Depends(g
                "amount": p.amount, "date": p.payment_date} for p, i in pays]
     results = agents.reconcile(bank_rows, ledger)
     bank_ids = {}
+    paid_ids = []
     for idx, b in enumerate(bank_rows):
         bt = BankTransaction(reference_number=b["reference"], transaction_date=b["date"],
                              amount=b["amount"], description=b["description"])
         db.add(bt); db.flush()
         bank_ids[idx] = bt.id
-        paid_ids = []
     for r in results:
         db.add(Reconciliation(payment_id=r["payment_id"], bank_transaction_id=bank_ids.get(r["bank_index"]),
                               match_status=r["status"], discrepancy_amount=r["discrepancy"]))
