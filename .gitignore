@@ -13,3 +13,6 @@ __pycache__/
 # runtime files
 backend/uploads/
 backend/batches/
+# evaluation data and trained models
+backend/data/
+backend/eval/models/

@@ -223,12 +223,14 @@ export const PoliciesAIPage: React.FC = () => {
             <AdminSettingRow
               checked={controls.enforceHumanApprovalGate}
               title="Enforce Human-Approval Gate"
+              description="High-value or low-confidence transactions always wait for a person before payment."
               onChange={(val) => updateControl('enforceHumanApprovalGate', val)}
             />
 
             <AdminSettingRow
               checked={controls.blockOnTaxNonCompliance}
               title="Strict Non-Compliance Blocking"
+              description="Transactions with a confident tax non-compliance verdict are blocked automatically."
               onChange={(val) => updateControl('blockOnTaxNonCompliance', val)}
             />
           </AdminPanel>
