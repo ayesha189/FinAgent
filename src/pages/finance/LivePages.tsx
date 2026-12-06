@@ -7,12 +7,12 @@ const Badge = ({ children, tone = 'neutral' }: { children: React.ReactNode; tone
     <span className={`badge badge-${tone}`}>{children}</span>
 );
 const Btn = ({
-    children, kind = 'secondary', onClick, disabled, type = 'button',
+    children, kind = 'secondary', onClick, disabled,
 }: {
     children: React.ReactNode; kind?: 'primary' | 'secondary' | 'quiet';
-    onClick?: () => void; disabled?: boolean; type?: 'button' | 'submit';
+    onClick?: () => void; disabled?: boolean;
 }) => (
-    <button className={`action action-${kind}`} onClick={onClick} disabled={disabled} type={type}>
+    <button className={`action action-${kind}`} onClick={onClick} disabled={disabled} type="button">
         <span>{children}</span>
     </button>
 );
@@ -26,7 +26,8 @@ const ErrorBox = ({ text }: { text: string | null }) =>
 const msg = (e: unknown) => (e instanceof Error ? e.message : 'Something went wrong');
 const toneOf = (s: string): Tone =>
     ['approved', 'paid', 'matched', 'compliant', 'none'].includes(s) ? 'success'
-        : ['blocked', 'rejected', 'non_compliant', 'hard', 'mismatch', 'amount_mismatch'].includes(s) ? 'warning'
+        : ['blocked', 'rejected', 'non_compliant', 'hard', 'mismatch', 'amount_mismatch',
+            'missing_po', 'missing_grn', 'uncertain', 'soft'].includes(s) ? 'warning'
             : 'info';
 
 // 1) Process invoice: upload, review fields, process, voucher
@@ -39,6 +40,12 @@ const FIELD_DEFS: [string, string, 'text' | 'date' | 'number'][] = [
     ['po_number', 'PO number', 'text'],
 ];
 
+// spacing used inside the two Process invoice panels (same 30px inset as the other panels)
+const PAD = '0 30px';
+const CHECK_ROW: React.CSSProperties = { borderTop: '1px solid var(--line)', padding: '12px 0' };
+const CHECK_TEXT: React.CSSProperties = { margin: '8px 0 0', fontSize: 12.5, lineHeight: 1.55 };
+const SOURCE: React.CSSProperties = { color: 'var(--muted)' };
+
 export function LiveInvoice() {
     const fileRef = useRef<HTMLInputElement>(null);
     const [busy, setBusy] = useState<string | null>(null);
@@ -46,15 +53,15 @@ export function LiveInvoice() {
     const [up, setUp] = useState<any>(null);
     const [status, setStatus] = useState('');
     const [form, setForm] = useState<Record<string, string>>({});
+    const [touched, setTouched] = useState<Record<string, boolean>>({});   // fields the officer edited
     const [category, setCategory] = useState('goods');
     const [dirty, setDirty] = useState(false);
     const [result, setResult] = useState<any>(null);
 
-    const reset = () => { setUp(null); setResult(null); setError(null); setDirty(false); };
+    const reset = () => { setUp(null); setResult(null); setError(null); setDirty(false); setTouched({}); };
 
     async function onFile(file: File) {
         reset();
-        // CHANGED (1/3): client-side extension and size check before uploading
         const ext = file.name.toLowerCase().match(/\.[^.]+$/)?.[0] ?? '';
         if (!['.pdf', '.png', '.jpg', '.jpeg', '.txt', '.eml'].includes(ext)) {
             setError('Only PDF, PNG, JPG, TXT or EML files are allowed.');
@@ -118,17 +125,19 @@ export function LiveInvoice() {
 
     const conf = up ? Math.round((up.confidence ?? 0) * 100) : 0;
 
+    // Hide a warning once the officer has edited the field it is about.
+    const shownWarnings: string[] = (up?.warnings ?? []).filter((w: string) =>
+        !Object.keys(touched).some((k) => touched[k] && w.startsWith(k + ' ')) &&
+        !(w.startsWith('Net amount') && (touched.total_amount || touched.tax_amount)));
+
     return (
         <div className="page page-enter">
             <section className="opening compact-opening">
                 <div>
-                    <p className="date">Invoice workspace</p>
-                    <h2>Process a supplier invoice</h2>
                     <p>Upload an invoice to extract, match, tax-check and risk-check it. Approved invoices get a voucher.</p>
                 </div>
             </section>
 
-            {/* CHANGED (2/3): accept now includes .eml */}
             <input ref={fileRef} type="file" accept=".pdf,.png,.jpg,.jpeg,.txt,.eml" style={{ display: 'none' }}
                 onChange={(e) => { const f = e.target.files?.[0]; if (f) onFile(f); e.target.value = ''; }} />
 
@@ -144,14 +153,18 @@ export function LiveInvoice() {
             {!up && !busy && (
                 <button className="upload-zone" type="button" onClick={() => fileRef.current?.click()}>
                     <strong>Choose an invoice file</strong>
-                    {/* CHANGED (3/3): label shows EML and the size limit */}
                     <p>PDF, PNG, JPG, TXT or EML (max 10 MB)</p>
                     <span className="action action-primary">Browse files from computer</span>
                 </button>
             )}
 
             {up && (
-                <section className="document-review">
+                <section className="document-review" style={{
+                    display: 'grid', alignItems: 'start', gap: 20,
+                    // before the result: one panel, centred. After the result: two equal columns.
+                    gridTemplateColumns: result ? 'repeat(auto-fit, minmax(340px, 1fr))' : 'minmax(0, 760px)',
+                    justifyContent: result ? undefined : 'center',
+                }}>
                     <div className="panel extracted">
                         <div className="panel-heading">
                             <div><span className="eyebrow">Extracted data · invoice #{up.invoice_id}</span><h3>Review fields</h3></div>
@@ -160,18 +173,37 @@ export function LiveInvoice() {
                                 {up.llm_used && <Badge tone="info">AI-assisted</Badge>}
                             </div>
                         </div>
+
                         {status === 'manual_queue' && (
-                            <p style={{ fontSize: 12.5, color: '#9b6b00' }}>
-                                Some required fields could not be read. Fill them in below, then press Process.
+                            <p style={{ fontSize: 12.5, color: '#9b6b00', margin: '0 0 12px', padding: PAD, lineHeight: 1.5 }}>
+                                Some required fields could not be read or verified. Check them below, then press Process.
                             </p>
                         )}
+                        {shownWarnings.length > 0 && (
+                            <div role="alert" style={{
+                                margin: '0 30px 14px', padding: '10px 14px', border: '1px solid #e0c98a',
+                                background: '#fff8e6', color: '#7a5a00', borderRadius: 4, fontSize: 12.5, lineHeight: 1.5
+                            }}>
+                                <strong>Please check against the document:</strong>
+                                <ul style={{ margin: '6px 0 0', paddingLeft: 18 }}>
+                                    {shownWarnings.map((w, i) => <li key={i}>{w}</li>)}
+                                </ul>
+                            </div>
+                        )}
+
                         {FIELD_DEFS.map(([k, label, type]) => (
                             <label key={k} className="field">
                                 <span>{label}</span>
                                 <div>
                                     <input type={type === 'number' ? 'text' : type} value={form[k] ?? ''}
                                         disabled={!!result}
-                                        onChange={(e) => { setForm({ ...form, [k]: e.target.value }); setDirty(true); }} />
+                                        style={up.field_checks?.[k] === false && !touched[k]
+                                            ? { borderColor: '#c0392b', background: '#fdf0f0' } : undefined}
+                                        onChange={(e) => {
+                                            setForm({ ...form, [k]: e.target.value });
+                                            setTouched({ ...touched, [k]: true });
+                                            setDirty(true);
+                                        }} />
                                 </div>
                             </label>
                         ))}
@@ -185,8 +217,9 @@ export function LiveInvoice() {
                                 </select>
                             </div>
                         </label>
+
                         {!result && (
-                            <div style={{ display: 'flex', gap: 8, marginTop: 14 }}>
+                            <div style={{ display: 'flex', gap: 8, padding: '16px 30px 26px' }}>
                                 <Btn kind="primary" onClick={processNow} disabled={!!busy}>Process invoice</Btn>
                                 <Btn kind="quiet" onClick={() => { reset(); fileRef.current?.click(); }} disabled={!!busy}>Upload another</Btn>
                             </div>
@@ -204,38 +237,48 @@ export function LiveInvoice() {
                                                     : result.status}</h3></div>
                                 <Badge tone={toneOf(result.status)}>{result.status}</Badge>
                             </div>
-                            <p style={{ fontSize: 13 }}>{result.reason}</p>
-                            <p style={{ fontSize: 11.5, color: 'var(--muted)' }}>Rule applied: {result.rule_applied}</p>
 
-                            {result.match && (
-                                <p style={{ fontSize: 12.5 }}><Badge tone={toneOf(result.match.status)}>Match: {result.match.status}</Badge>{' '}
-                                    {result.match.details}</p>
-                            )}
-                            {result.tax && (
-                                <p style={{ fontSize: 12.5 }}><Badge tone={toneOf(result.tax.status)}>Tax: {result.tax.status}</Badge>{' '}
-                                    {result.tax.explanation}{' '}
-                                    <small style={{ color: 'var(--muted)' }}>({result.tax.explained_by === 'ollama' ? 'explained by local AI' : 'template text'})</small></p>
-                            )}
-                            {result.risk && (
-                                <p style={{ fontSize: 12.5 }}><Badge tone={toneOf(result.risk.flag)}>Risk: {result.risk.score} ({result.risk.flag})</Badge>{' '}
-                                    {result.risk.explanation}{' '}
-                                    <small style={{ color: 'var(--muted)' }}>({result.risk.explained_by === 'ollama' ? 'explained by local AI' : 'template text'})</small></p>
-                            )}
+                            <div style={{ padding: '0 30px 26px' }}>
+                                <p style={{ fontSize: 13, lineHeight: 1.6, margin: '0 0 6px' }}>{result.reason}</p>
+                                <p style={{ fontSize: 11.5, color: 'var(--muted)', margin: '0 0 16px' }}>Rule applied: {result.rule_applied}</p>
 
-                            {result.voucher && (
-                                <div style={{ marginTop: 14, padding: 12, border: '1px solid var(--line)', borderRadius: 4 }}>
-                                    <span className="eyebrow">Voucher</span>
-                                    <h3 style={{ margin: '4px 0' }}>{result.voucher.voucher_number}</h3>
-                                    <p style={{ margin: 0, fontSize: 12.5 }}>Amount: <strong>{money(result.voucher.amount)}</strong></p>
-                                    <p style={{ margin: '4px 0 10px', fontSize: 11, wordBreak: 'break-all', color: 'var(--muted)' }}>
-                                        SHA-256: {result.voucher.batch_hash}</p>
-                                    <Btn kind="primary" onClick={() =>
-                                        downloadFile(`/payments/${result.voucher.payment_id}/file`, `${result.voucher.voucher_number}.csv`)
-                                            .catch((e) => setError(msg(e)))}>Download payment file</Btn>
+                                {result.match && (
+                                    <div style={CHECK_ROW}>
+                                        <Badge tone={toneOf(result.match.status)}>Match: {result.match.status}</Badge>
+                                        <p style={CHECK_TEXT}>{result.match.details}</p>
+                                    </div>
+                                )}
+                                {result.tax && (
+                                    <div style={CHECK_ROW}>
+                                        <Badge tone={toneOf(result.tax.status)}>Tax: {result.tax.status}</Badge>
+                                        <p style={CHECK_TEXT}>{result.tax.explanation}{' '}
+                                            <small style={SOURCE}>({result.tax.explained_by === 'ollama' ? 'explained by local AI' : 'template text'})</small></p>
+                                    </div>
+                                )}
+                                {result.risk && (
+                                    <div style={CHECK_ROW}>
+                                        <Badge tone={toneOf(result.risk.flag)}>Risk: {result.risk.score} ({result.risk.flag})</Badge>
+                                        <p style={CHECK_TEXT}>{result.risk.explanation}{' '}
+                                            <small style={SOURCE}>({result.risk.explained_by === 'ollama' ? 'explained by local AI' : 'template text'})</small></p>
+                                    </div>
+                                )}
+
+                                {result.voucher && (
+                                    <div style={{ marginTop: 16, padding: 14, border: '1px solid var(--line)', borderRadius: 4 }}>
+                                        <span className="eyebrow">Voucher</span>
+                                        <h3 style={{ margin: '4px 0' }}>{result.voucher.voucher_number}</h3>
+                                        <p style={{ margin: 0, fontSize: 12.5 }}>Amount: <strong>{money(result.voucher.amount)}</strong></p>
+                                        <p style={{ margin: '6px 0 12px', fontSize: 11, wordBreak: 'break-all', color: 'var(--muted)' }}>
+                                            SHA-256: {result.voucher.batch_hash}</p>
+                                        <Btn kind="primary" onClick={() =>
+                                            downloadFile(`/payments/${result.voucher.payment_id}/file`, `${result.voucher.voucher_number}.csv`)
+                                                .catch((e) => setError(msg(e)))}>Download payment file</Btn>
+                                    </div>
+                                )}
+
+                                <div style={{ marginTop: 18 }}>
+                                    <Btn kind="quiet" onClick={reset}>Process another invoice</Btn>
                                 </div>
-                            )}
-                            <div style={{ marginTop: 14 }}>
-                                <Btn kind="quiet" onClick={reset}>Process another invoice</Btn>
                             </div>
                         </div>
                     )}
@@ -479,7 +522,7 @@ export function LiveReconcile() {
         catch (e) { setError(msg(e)); }
     }
 
-        const label: Record<string, string> = {
+    const label: Record<string, string> = {
         matched: 'Matched', amount_mismatch: 'Amount mismatch',
         unmatched_bank: 'Not in our records', unmatched_ledger: 'Not on bank statement',
         credit_entry: 'Money received (not a payment)',
@@ -488,8 +531,9 @@ export function LiveReconcile() {
     return (
         <div className="page page-enter">
             <section className="opening compact-opening">
-                <div><p className="date">Bank reconciliation</p><h2>Match the bank statement with issued vouchers</h2>
-                    <p>CSV columns needed: date, description, amount, reference. Use a minus amount for payments made (e.g. -11800) and a plus amount for money received.</p></div>
+                <div>
+                    <p>Match the bank statement with issued vouchers. CSV columns needed: date, description, amount, reference. Use a minus amount for payments made (e.g. -11800) and a plus amount for money received.</p>
+                </div>
                 <Btn kind="primary" onClick={() => fileRef.current?.click()} disabled={busy}>{busy ? 'Importing...' : 'Import statement'}</Btn>
             </section>
             <input ref={fileRef} type="file" accept=".csv" style={{ display: 'none' }}
@@ -554,6 +598,10 @@ export function LiveReconcile() {
 // 4) Reports and forecast: POST /reports/generate, POST /ledger
 type Tab = 'Summary' | 'Profit & loss' | 'Balance sheet' | 'Forecast';
 
+const METHOD_LABEL: Record<string, string> = {
+    linear_trend: 'Linear trend', moving_average: 'Moving average', seasonal_trend: 'Seasonal trend',
+};
+
 export function LiveReports() {
     const [from, setFrom] = useState('');
     const [to, setTo] = useState('');
@@ -591,8 +639,9 @@ export function LiveReports() {
     return (
         <div className="page page-enter">
             <section className="opening compact-opening">
-                <div><p className="date">Management reporting</p><h2>Performance and forecast</h2>
-                    <p>Built from the ledger. Leave the dates empty to use all data.</p></div>
+                <div>
+                    <p>Performance and forecast, built from the ledger. Leave the dates empty to use all data.</p>
+                </div>
             </section>
 
             <ErrorBox text={error} />
@@ -669,7 +718,7 @@ export function LiveReports() {
                         <div className="statement-panel">
                             <div className="forecast-grid">
                                 <div className="forecast-card"><span className="eyebrow">Method</span>
-                                    <strong style={{ fontSize: 18 }}>{fc.method === 'linear_trend' ? 'Linear trend' : fc.method === 'moving_average' ? 'Moving average' : 'No data'}</strong>
+                                    <strong style={{ fontSize: 18 }}>{METHOD_LABEL[fc.method] ?? 'No data'}</strong>
                                     <p>{fc.note}</p></div>
                                 {fc.values.map((v: number, i: number) => (
                                     <div className="forecast-card" key={i}><span className="eyebrow">Next month +{i + 1}</span>
