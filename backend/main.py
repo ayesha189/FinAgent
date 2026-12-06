@@ -19,7 +19,7 @@ from security import (FO, ADMIN, AUDITOR, hash_password, check_password,
                       create_token, current_user, require)
 
 DEFAULT_SETTINGS = {"approval_limit": 500000, "risk_limit": 40,
-                    "high_amount": 100000, "ocr_confidence_min": 0.5}
+                    "high_amount": 100000, "ocr_confidence_min": 0.6}
 
 
 @asynccontextmanager
@@ -464,7 +464,55 @@ def patch_vendor(vid: int, b: dict, db: Session = Depends(get_db), u: User = Dep
     audit.log(db, u.id, "update_vendor", "vendor", vid, json.dumps(b))
     return row(v)
 
+TEMPLATE_FIELDS = ("invoice_number", "invoice_date", "due_date", "total_amount", "tax_amount", "po_number")
 
+
+def load_templates(db):
+    """Active vendor templates as plain dicts (agents never touch the database)."""
+    return [{"vendor_name": t.vendor_name, "patterns": json.loads(t.patterns)}
+            for t in db.query(VendorTemplate).filter(VendorTemplate.active.is_(True)).all()]
+
+
+class TemplateIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    vendor_name: str = Field(min_length=2, max_length=200)
+    patterns: dict[str, str]
+    active: bool = True
+
+
+@app.get("/admin/vendor-templates")
+def list_templates(db: Session = Depends(get_db), u: User = Depends(require(ADMIN))):
+    return [{**row(t), "patterns": json.loads(t.patterns)}
+            for t in db.query(VendorTemplate).order_by(VendorTemplate.id).all()]
+
+
+@app.put("/admin/vendor-templates")
+def save_template(b: TemplateIn, db: Session = Depends(get_db), u: User = Depends(require(ADMIN))):
+    name = b.vendor_name.strip()
+    if not b.patterns:
+        raise HTTPException(422, "At least one field pattern is required")
+    for k, pat in b.patterns.items():
+        if k not in TEMPLATE_FIELDS:
+            raise HTTPException(422, f"Unknown field '{k}'. Allowed: {', '.join(TEMPLATE_FIELDS)}")
+        if len(pat) > 200:
+            raise HTTPException(422, f"Pattern for '{k}' is too long (max 200 characters)")
+        try:
+            rx = re.compile(pat, re.I)
+        except re.error as e:
+            raise HTTPException(422, f"Pattern for '{k}' is not a valid regex: {e}")
+        if rx.groups != 1:
+            raise HTTPException(422, f"Pattern for '{k}' must have exactly one capture group ( ... )")
+    t = db.query(VendorTemplate).filter(func.lower(VendorTemplate.vendor_name) == name.lower()).first()
+    if not t:
+        t = VendorTemplate(vendor_name=name)
+        db.add(t)
+    t.patterns = json.dumps(b.patterns)
+    t.active = b.active
+    t.updated_at = datetime.utcnow()
+    db.commit()
+    audit.log(db, u.id, "save_vendor_template", "vendor_template", t.id,
+              f"{name}, fields={sorted(b.patterns)}, active={b.active}")
+    return {**row(t), "patterns": b.patterns}
 # =============================================================== PO / GRN / LEDGER (master data)
 class POIn(BaseModel):
     vendor_name: str
@@ -570,21 +618,25 @@ async def upload_invoice(file: UploadFile = File(...), db: Session = Depends(get
     with open(path, "wb") as fh:
         fh.write(data)
     doc_text, ocr = agents.read_text(path, data)
-    fields, conf, llm_used, method = agents.extract_fields(doc_text)
+    fields, conf, llm_used, method = agents.extract_fields(doc_text, load_templates(db))
     if ocr:
         conf = round(conf * 0.9, 2)
+    checks, warnings = agents.verify_fields(fields, doc_text)
+    bad_required = [k for k in ("vendor_name", "invoice_number", "total_amount") if checks.get(k) is False]
+    if checks:
+        conf = round(conf * sum(checks.values()) / len(checks), 2)   # only verified fields count fully
     inv = Invoice(**fields, confidence_score=conf, document_path=path, created_by=u.id)
     if fields["vendor_name"]:
         inv.vendor_id = get_or_create_vendor(db, fields["vendor_name"]).id
-    ok = invoice_ready(inv) and conf >= get_settings(db)["ocr_confidence_min"]
+    ok = invoice_ready(inv) and conf >= get_settings(db)["ocr_confidence_min"] and not bad_required
     inv.processing_status = "extracted" if ok else "manual_queue"
     db.add(inv); db.commit()
     audit.log(db, u.id, "upload_invoice", "invoice", inv.id,
               f"file={os.path.basename(file.filename or '')}, method={method}, ocr={ocr}, "
-              f"confidence={conf}, status={inv.processing_status}")
+              f"confidence={conf}, status={inv.processing_status}, warnings={len(warnings)}")
     return {"invoice_id": inv.id, "status": inv.processing_status, "confidence": conf,
-            "llm_used": llm_used, "method": method, "ocr_used": ocr, "fields": fields}
-
+            "llm_used": llm_used, "method": method, "ocr_used": ocr,
+            "field_checks": checks, "warnings": warnings, "fields": fields}
 
 @app.put("/invoices/{iid}/fields")
 def correct_fields(iid: int, b: InvoiceFields, db: Session = Depends(get_db), u: User = Depends(require(FO))):

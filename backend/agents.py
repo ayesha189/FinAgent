@@ -184,7 +184,17 @@ def regex_fields(text: str):
         "tax_amount": tax,
         "po_number": find(r"(?:\bPO|Purchase Order)\s*(?:No\.?|Number|#)?\s*[:\-]\s*([A-Za-z0-9][A-Za-z0-9\-/]*)", 0),
     }
-    f["category"] = "services" if re.search(r"service", text, re.I) else "goods"  # rule-based class
+    f["category"] = "services" if re.search(r"service", text, re.I) else "goods" # rule-based class
+        # "PO-9003": the label regex can swallow the dash and keep only "9003". Restore the full token.
+    po = f.get("po_number")
+    if po:
+        m = re.search(r"\b(PO[-/]" + re.escape(str(po)) + r")\b", text, re.I)
+        if m:
+            f["po_number"] = m.group(1)
+    else:                                          # no label at all, but a PO-xxxx token exists
+        m = re.search(r"\b(PO[-/]\d[A-Za-z0-9\-/]*)", text, re.I)
+        if m:
+            f["po_number"] = m.group(1)
     f = _sane(f, text)                                 # galat match ko yahin pakdo
     keys = [k for k in FIELD_KEYS if k != "due_date"]  # due_date optional hai
     confidence = round(sum(1 for k in keys if f[k] is not None) / len(keys), 2)
@@ -209,25 +219,151 @@ def _sane(f: dict, text: str = "") -> dict:
     return f
 
 REQUIRED_KEYS = ["invoice_number", "vendor_name", "invoice_date", "total_amount"]
+_CONF_KEYS = [k for k in FIELD_KEYS if k != "due_date"]   # due_date optional hai
 
 
-def extract_fields(text: str):
-    """Regex first. The local LLM is called ONLY if a required field is still missing.
-    Returns (fields, confidence, llm_used, method)."""
+def template_fields(text: str, templates):
+    """templates: list of {"vendor_name", "patterns": {field: regex with ONE capture group}}.
+    The first template whose vendor name appears in the text is applied.
+    Returns {} if no template matches, else a dict of fields (always includes vendor_name)."""
+    low = text.lower()
+    for t in sorted(templates or [], key=lambda t: -len(t["vendor_name"])):   # longest name first
+        if t["vendor_name"].lower() not in low:
+            continue
+        out = {"vendor_name": t["vendor_name"]}
+        for k, pat in (t.get("patterns") or {}).items():
+            if k not in FIELD_KEYS:
+                continue
+            try:
+                m = re.search(pat, text, re.I)
+            except re.error:
+                continue
+            if not m:
+                continue
+            raw = m.group(1).strip()
+            if k in ("total_amount", "tax_amount"):
+                v = _num(raw)
+            elif k in ("invoice_date", "due_date"):
+                v = parse_date(raw)
+            else:
+                v = raw
+            if v not in (None, ""):
+                out[k] = v
+        return out
+    return {}
+FEWSHOT = """Extract invoice fields. Reply ONLY with JSON using keys: vendor_name, invoice_number, \
+invoice_date (YYYY-MM-DD), due_date (YYYY-MM-DD), total_amount (number), tax_amount (number), \
+po_number. Copy identifiers exactly as written, including prefixes such as PO- or INV-. \
+Use null if a field is not present. Never copy values from the examples.
+
+Example 1
+TEXT:
+ALPHA TRADERS
+Invoice No: AT-1042
+Date: 15/03/2026
+Due Date: 14/04/2026
+PO No: PO-7788
+Subtotal: 20,000.00
+Sales Tax 18%: 3,600.00
+Total: 23,600.00
+JSON:
+{"vendor_name": "Alpha Traders", "invoice_number": "AT-1042", "invoice_date": "2026-03-15", \
+"due_date": "2026-04-14", "total_amount": 23600, "tax_amount": 3600, "po_number": "PO-7788"}
+
+Example 2
+TEXT:
+Bill from: Karachi Stationers
+Bill #: KS/26/311
+Issued: 2026-02-02
+Order ref: PO-1203
+Amount payable: Rs. 5,310
+of which GST: Rs. 810
+JSON:
+{"vendor_name": "Karachi Stationers", "invoice_number": "KS/26/311", "invoice_date": "2026-02-02", \
+"due_date": null, "total_amount": 5310, "tax_amount": 810, "po_number": "PO-1203"}
+
+Example 3
+TEXT:
+Invoice no: 55120934
+Date of issue: 11/30/2025
+Seller:
+Nord Handel GmbH
+Total $ 800,00 $ 80,00 $ 880,00
+JSON:
+{"vendor_name": "Nord Handel GmbH", "invoice_number": "55120934", "invoice_date": "2025-11-30", \
+"due_date": null, "total_amount": 880, "tax_amount": 80, "po_number": null}
+
+Now the real invoice.
+TEXT:
+"""
+
+_DATE_ANY = re.compile(r"\d{4}-\d{2}-\d{2}|\d{1,2}[/-]\d{1,2}[/-]\d{4}")
+
+
+def verify_fields(f: dict, text: str):
+    """Check that each extracted value really appears in the document text.
+    Returns (checks, warnings). checks: {field: True/False}, only for fields that have a value."""
+    ntext = re.sub(r"[^a-z0-9]", "", text.lower())
+    amounts = {round(n, 2) for n in (_num(x) for x in _AMT_ANY.findall(text)) if n}
+    dates = {parse_date(d) for d in _DATE_ANY.findall(text)} - {None}
+    checks, warnings = {}, []
+    v = f.get("vendor_name")
+    if v:
+        words = re.findall(r"[A-Za-z0-9]+", str(v))
+        # whole name, not a piece of a longer token such as "TEST" inside "TEST-604"
+        pat = (r"(?<![A-Za-z0-9])(?<![A-Za-z0-9][\-/])"
+               + r"[\s\-.,&]*".join(re.escape(w) for w in words)
+               + r"(?![A-Za-z0-9])(?![\-/][A-Za-z0-9])")
+        checks["vendor_name"] = bool(words) and bool(re.search(pat, text, re.I))
+    for k in ("invoice_number", "po_number"):          # whole token: "9003" must not be part of "PO-9003"
+        v = f.get(k)
+        if v:
+            checks[k] = bool(re.search(r"(?<![A-Za-z0-9\-/])" + re.escape(str(v)) + r"(?![A-Za-z0-9\-/])",
+                                       text, re.I))
+    for k in ("total_amount", "tax_amount"):
+        v = f.get(k)
+        if v is not None:
+            checks[k] = round(float(v), 2) in amounts
+    for k in ("invoice_date", "due_date"):
+        v = f.get(k)
+        if v:
+            checks[k] = v in dates
+
+    for k, ok in checks.items():
+        if not ok:
+            warnings.append(f"{k} '{f.get(k)}' was not found in the document exactly as extracted.")
+
+    t, x = f.get("total_amount"), f.get("tax_amount")
+    if t and x is not None and t > x:
+        if round(t - x, 2) not in amounts:
+            warnings.append("Net amount (total minus tax) is not shown on the document: "
+                            "total or tax may be wrong.")
+        rate = x / (t - x) * 100
+        if rate > 30:
+            warnings.append(f"Tax is {rate:.0f}% of the net amount, which is unusually high.")
+    return checks, warnings
+
+def extract_fields(text: str, templates=None):
+    """Template first (known repeat vendors), then regex, then the local LLM ONLY if a required
+    field is still missing. Returns (fields, confidence, llm_used, method)."""
     f, conf = regex_fields(text)
     if not text.strip():
         return f, 0.0, False, "none"
 
+    tf = template_fields(text, templates)
+    used_template = len(tf) > 1                    # vendor name alone is not a real template hit
+    if used_template:
+        f.update(tf)                               # template values win over regex
+        f = _sane(f, text)
+        conf = round(sum(1 for k in _CONF_KEYS if f.get(k) is not None) / len(_CONF_KEYS), 2)
+
     missing = [k for k in REQUIRED_KEYS if f.get(k) is None]
     if not missing:
-        return f, conf, False, "regex"             # sab mil gaya: Ollama skip
+        return f, conf, False, ("template" if used_template else "regex")   # Ollama skip
 
-    ai = llm("Extract invoice fields from the text below. Reply ONLY with JSON using keys: vendor_name, "
-             "invoice_number, invoice_date (YYYY-MM-DD), due_date (YYYY-MM-DD), total_amount (number), "
-             "tax_amount (number), po_number. Use null if a field is not present.\n\nTEXT:\n" + text[:4000],
-             as_json=True)
+    ai = llm(FEWSHOT + text[:4000] + "\nJSON:", as_json=True)
     if not isinstance(ai, dict):
-        return f, conf, False, "regex"             # Ollama band: regex ka result hi
+        return f, conf, False, ("template" if used_template else "regex")   # Ollama band
 
     for k in ("vendor_name", "invoice_number", "po_number"):
         if f.get(k) is None and ai.get(k) not in (None, "", "null"):
@@ -239,10 +375,8 @@ def extract_fields(text: str):
         if f.get(k) is None and ai.get(k) not in (None, "", "null"):
             f[k] = parse_date(ai[k])
     f = _sane(f, text)
-    keys = [k for k in FIELD_KEYS if k != "due_date"]
-    conf = round(sum(1 for k in keys if f.get(k) is not None) / len(keys), 2)
-    return f, conf, True, "regex+llm"
-
+    conf = round(sum(1 for k in _CONF_KEYS if f.get(k) is not None) / len(_CONF_KEYS), 2)
+    return f, conf, True, ("template+llm" if used_template else "regex+llm")
 
 def three_way_match(inv: dict, po: dict | None, grn: dict | None, tol: float = 1.0) -> dict:
     """Deterministic Invoice vs PO vs GRN match (compares inclusive totals)."""
