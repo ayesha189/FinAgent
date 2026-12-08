@@ -193,6 +193,14 @@ class Budget(Base):
     amount: Mapped[float] = mapped_column(Float)
 
 
+class OpeningBalance(Base):
+    __tablename__ = "opening_balances"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    section: Mapped[str] = mapped_column(String(10))  # asset | liability
+    name: Mapped[str] = mapped_column(String(50))
+    amount: Mapped[float] = mapped_column(Float)
+
+
 class VendorTemplate(Base):
     __tablename__ = "vendor_templates"
     id: Mapped[int] = mapped_column(primary_key=True)

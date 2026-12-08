@@ -11,7 +11,7 @@ import analytics
 import audit
 from agents import explain
 from database import get_db
-from models import User, LedgerEntry, Payment, FinancialReport, Budget
+from models import User, LedgerEntry, Payment, FinancialReport, Budget, OpeningBalance
 from security import FO, ADMIN, AUDITOR, require
 
 router = APIRouter()
@@ -58,6 +58,50 @@ def save_budget(b: BudgetIn, db: Session = Depends(get_db), u: User = Depends(re
     return {"id": item.id, "month": item.month, "category": item.category, "amount": item.amount}
 
 
+class OpeningBalanceIn(BaseModel):
+    section: str = Field(pattern="^(asset|liability)$")
+    name: str = Field(min_length=1, max_length=50)
+    amount: float = Field(ge=0)  # 0 removes the line from the balance sheet
+
+
+@router.post("/opening-balances")
+def save_opening_balance(b: OpeningBalanceIn, db: Session = Depends(get_db), u: User = Depends(require(FO, ADMIN))):
+    name = b.name.strip().lower().replace(" ", "_")
+    item = db.query(OpeningBalance).filter_by(section=b.section, name=name).first()
+    if item:
+        item.amount = b.amount
+    else:
+        item = OpeningBalance(section=b.section, name=name, amount=b.amount)
+        db.add(item)
+    db.commit()
+    audit.log(db, u.id, "save_opening_balance", "opening_balance", item.id, f"{b.section} {name} {b.amount}")
+    return {"id": item.id, "section": item.section, "name": item.name, "amount": item.amount}
+
+
+def balance_sheet(db: Session, entries: list, as_of: date) -> dict:
+    """Position on the as_of date. Unreconciled vouchers are payables; other expenses are treated as paid."""
+    upto = [e for e in entries if e.entry_date <= as_of]
+    retained = sum(e.amount if e.entry_type == "revenue" else -e.amount for e in upto)
+    booked = {e.source for e in upto}
+    payable = sum(p.amount for p in db.query(Payment).filter_by(payment_status="issued").all()
+                  if f"invoice:{p.invoice_id}" in booked)
+    assets = {"cash": retained + payable}
+    liabilities = {"accounts_payable": payable}
+    opening_capital = 0
+    for o in db.query(OpeningBalance).all():
+        if not o.amount:
+            continue
+        side = assets if o.section == "asset" else liabilities
+        side[o.name] = side.get(o.name, 0) + o.amount
+        opening_capital += o.amount if o.section == "asset" else -o.amount
+    total_assets, total_liabilities = sum(assets.values()), sum(liabilities.values())
+    return {"assets": assets, "liabilities": liabilities,
+            "total_assets": total_assets, "total_liabilities": total_liabilities,
+            "equity": total_assets - total_liabilities,
+            "equity_breakdown": {"opening_capital": opening_capital, "retained_earnings": retained},
+            "note": "Based on opening balances and ledger entries. Depreciation and tax accounts are not included."}
+
+
 class ReportIn(BaseModel):
     from_date: Optional[date] = None
     to_date: Optional[date] = None
@@ -80,12 +124,7 @@ def gen_report(b: ReportIn, db: Session = Depends(get_db), u: User = Depends(req
         if e.entry_type == "expense":
             by_cat[e.category] = by_cat.get(e.category, 0) + e.amount
     pnl = {"revenue": rev, "expenses": exp, "expenses_by_category": by_cat, "net_profit": rev - exp}
-    # simplified balance sheet: cash = revenue - paid expenses; payables = issued-but-unreconciled vouchers
-    paid = sum(p.amount for p in db.query(Payment).filter_by(payment_status="reconciled").all())
-    payable = sum(p.amount for p in db.query(Payment).filter_by(payment_status="issued").all())
-    cash = rev - paid
-    bs = {"assets": {"cash": cash}, "liabilities": {"accounts_payable": payable},
-          "equity": cash - payable, "note": "Simplified balance sheet"}
+    bs = balance_sheet(db, all_entries, end)
     months = {}
     for e in all_entries:
         k = e.entry_date.strftime("%Y-%m")
