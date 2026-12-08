@@ -19,7 +19,7 @@ from security import (FO, ADMIN, AUDITOR, hash_password, check_password,
                       create_token, current_user, require)
 
 DEFAULT_SETTINGS = {"approval_limit": 500000, "risk_limit": 40,
-                    "high_amount": 100000, "ocr_confidence_min": 0.6}
+                    "high_amount": 100000, "ocr_confidence_min": 0.6, "po_required_above": 50000}
 
 
 @asynccontextmanager
@@ -81,7 +81,7 @@ def health_ollama():
 
 @app.get("/db-test")
 def db_test(db: Session = Depends(get_db)):
-    return {"db": db.execute(__import__("sqlalchemy").text("SELECT 1")).scalar()}
+    return {"db": db.execute(text("SELECT 1")).scalar()}
 
 
 # =============================================================== AUTH (UC-1)
@@ -150,7 +150,6 @@ class RegisterIn(BaseModel):
             raise ValueError("Password cannot be blank")
         return v
 
-EMAIL_PATTERN = re.compile(r"^[a-z0-9._%+-]+@[a-z0-9-]+(\.[a-z0-9-]+)*\.[a-z]{2,}$")
 NTN_PATTERN = re.compile(r"^[0-9-]{7,15}$")
 
 @app.post("/auth/register", status_code=201)
@@ -417,7 +416,7 @@ def add_vendor(b: VendorIn, db: Session = Depends(get_db), u: User = Depends(req
         raise HTTPException(422, "Vendor name, NTN and accounts email are all required")
     if not NTN_PATTERN.match(ntn):
         raise HTTPException(422, "Please enter a valid NTN, for example 1234567-8")
-    if len(email) > 150 or not EMAIL_PATTERN.match(email):
+    if len(email) > 150 or not EMAIL_RE.match(email):
         raise HTTPException(422, "Please enter a valid accounts email")
 
     # No duplicates: name and email are compared ignoring upper/lower case
@@ -449,7 +448,7 @@ def patch_vendor(vid: int, b: dict, db: Session = Depends(get_db), u: User = Dep
         b["tax_number"] = ntn
     if "contact_email" in b:
         email = str(b["contact_email"] or "").strip().lower()
-        if len(email) > 150 or not EMAIL_PATTERN.match(email):
+        if len(email) > 150 or not EMAIL_RE.match(email):
             raise HTTPException(422, "Please enter a valid accounts email")
         if db.query(Vendor).filter(func.lower(Vendor.contact_email) == email, Vendor.id != vid).first():
             raise HTTPException(409, "A vendor with this email already exists")
@@ -591,13 +590,14 @@ def invoice_ready(inv):
 
 ALLOWED_EXT = {".pdf", ".png", ".jpg", ".jpeg", ".txt", ".eml"}
 MAX_BYTES = 10 * 1024 * 1024
-MAGIC = {".pdf": b"%PDF", ".png": b"\x89PNG", ".jpg": b"\xff\xd8", ".jpeg": b"\xff\xd8"}
+MAGIC = {".pdf": b"%PDF", ".png": b"\x89PNG", ".jpg": b"\xff\xd8", ".jpeg": b"\xff\xd8", ".xlsx": b"PK"}
+STATEMENT_EXT = {".csv", ".xlsx", ".pdf", ".png", ".jpg", ".jpeg"}
 
 
-async def read_validated(file: UploadFile):
+async def read_validated(file: UploadFile, allowed=ALLOWED_EXT):
     ext = os.path.splitext(file.filename or "")[1].lower()
-    if ext not in ALLOWED_EXT:
-        raise HTTPException(400, f"File type '{ext or 'unknown'}' not allowed. Use: {', '.join(sorted(ALLOWED_EXT))}")
+    if ext not in allowed:
+        raise HTTPException(400, f"File type '{ext or 'unknown'}' not allowed. Use: {', '.join(sorted(allowed))}")
     data = bytearray()
     while chunk := await file.read(1024 * 1024):
         data.extend(chunk)
@@ -675,22 +675,35 @@ def process_invoice(iid: int, db: Session = Depends(get_db), u: User = Depends(r
     inv = db.get(Invoice, iid)
     if not inv or inv.processing_status not in ("extracted", "stuck"):
         raise HTTPException(400, "Invoice not found, or not ready (complete missing fields first)")
+    if not inv.total_amount:                           # credit bill: nothing to pay, so no review and no voucher
+        reason = "Nothing is payable (total is 0, e.g. a credit balance). Closed without a payment voucher."
+        db.add(OrchestratorDecision(invoice_id=inv.id, rule_applied="R0_nothing_payable",
+                                    final_action="closed", reason=reason))
+        inv.processing_status = "closed"
+        db.commit()
+        audit.log(db, u.id, "process_invoice", "invoice", inv.id, f"rule=R0_nothing_payable; action=closed; {reason}")
+        return {"invoice_id": inv.id, "status": "closed", "rule_applied": "R0_nothing_payable",
+                "reason": reason, "match": None, "tax": None, "risk": None}
     was_stuck = inv.processing_status == "stuck"
     s = get_settings(db)
     vendor = db.get(Vendor, inv.vendor_id)
     prior = db.query(Invoice).filter(Invoice.vendor_id == inv.vendor_id, Invoice.id != inv.id,
                                      Invoice.processing_status.in_(["approved", "paid", "pending_review", "rejected", "blocked"])).all()
     amounts = [p.total_amount for p in prior if p.total_amount]
+    dup_q = db.query(Invoice).filter(Invoice.vendor_id == inv.vendor_id, Invoice.id != inv.id,
+                                     Invoice.invoice_number == inv.invoice_number)
+    if inv.category == "utility":   # the same reference number comes every month, so compare the bill date too
+        dup_q = dup_q.filter(Invoice.invoice_date == inv.invoice_date)
     risk_ctx = {
-        "duplicate": db.query(Invoice).filter(Invoice.vendor_id == inv.vendor_id, Invoice.id != inv.id,
-                                              Invoice.invoice_number == inv.invoice_number).count() > 0,
+        "duplicate": dup_q.count() > 0,
         "blacklisted": bool(vendor.blacklisted),
         "vendor_avg": sum(amounts) / len(amounts) if amounts else None,
         "vendor_count": len(prior), "high_amount": s["high_amount"], "risk_limit": s["risk_limit"]}
     po = db.query(PurchaseOrder).filter_by(po_number=inv.po_number).first() if inv.po_number else None
     grn = db.query(GoodsReceipt).filter_by(po_id=po.id).order_by(GoodsReceipt.id.desc()).first() if po else None
     d = {"total_amount": inv.total_amount, "tax_amount": inv.tax_amount, "category": inv.category,
-         "invoice_date": inv.invoice_date}
+         "invoice_date": inv.invoice_date, "po_number": inv.po_number,
+         "po_required_above": s["po_required_above"]}
     res, stuck = agents.run_agents(d, row(po) if po else None, row(grn) if grn else None, risk_ctx)
     rule, action, reason = agents.arbitrate(res, stuck, inv.total_amount, s["approval_limit"])
     if was_stuck and action == "stuck":
@@ -798,6 +811,8 @@ def review(iid: int, b: DecisionIn, db: Session = Depends(get_db), u: User = Dep
         raise HTTPException(400, "decision must be approve or reject")
     if b.decision == "reject" and not b.reason:
         raise HTTPException(400, "A reason is required to reject")
+    if b.decision == "approve" and not inv.total_amount:
+        raise HTTPException(400, "Nothing is payable on this invoice (total is 0): reject it, or correct the total")
     db.add(Approval(invoice_id=iid, user_id=u.id, decision=b.decision, comments=b.reason))
     inv.processing_status = "approved" if b.decision == "approve" else "rejected"
     db.commit()
@@ -831,14 +846,16 @@ def payment_file(pid: int, db: Session = Depends(get_db), u: User = Depends(requ
 async def reconcile_upload(file: UploadFile = File(...), db: Session = Depends(get_db),
                            u: User = Depends(require(FO))):
     try:
-        data, _ = await uploads.read_upload(file, allowed={".csv"})
+        data, ext = await read_validated(file, STATEMENT_EXT)
     except HTTPException as e:
         audit.log(db, u.id, "upload_rejected", "reconciliation", None,
                   f"file={uploads.clean_name(file.filename)}, reason={e.detail}")
         raise
-    bank_rows = agents.parse_statement(data)
+    bank_rows, notes = agents.parse_statement(ext, data)
     if not bank_rows:
-        raise HTTPException(400, "Statement unreadable: CSV needs columns date, description, amount, reference")
+        raise HTTPException(400, "Statement unreadable. " + (" ".join(notes) or
+                            "CSV / Excel needs columns date, description and amount (or debit and credit); "
+                            "a PDF or scan needs a date and an amount with two decimals on each transaction line."))
 
     def _key(ref, d, amt, desc):
         d = d.date() if hasattr(d, "date") else d
@@ -851,7 +868,7 @@ async def reconcile_upload(file: UploadFile = File(...), db: Session = Depends(g
                  if _key(b["reference"], b["date"], b["amount"], b["description"]) not in stored]
     skipped = total_rows - len(bank_rows)
     if not bank_rows:
-        return {"summary": {}, "results": [], "skipped": skipped}
+        return {"summary": {}, "results": [], "skipped": skipped, "notes": notes}
 
     pays = db.query(Payment, Invoice).join(Invoice, Invoice.id == Payment.invoice_id)\
              .filter(Payment.payment_status == "issued").all()
@@ -882,7 +899,7 @@ async def reconcile_upload(file: UploadFile = File(...), db: Session = Depends(g
     for r in results:
         summary[r["status"]] = summary.get(r["status"], 0) + 1
     audit.log(db, u.id, "reconcile_statement", "reconciliation", None, json.dumps(summary))
-    return {"summary": summary, "results": results, "skipped": skipped}
+    return {"summary": summary, "results": results, "skipped": skipped, "notes": notes}
 
 
 @app.get("/reconciliation")
@@ -922,8 +939,7 @@ class ReportIn(BaseModel):
 
 @app.post("/reports/generate")
 def gen_report(b: ReportIn, db: Session = Depends(get_db), u: User = Depends(require(FO, ADMIN, AUDITOR))):
-    q = db.query(LedgerEntry)
-    all_entries = q.all()
+    all_entries = db.query(LedgerEntry).all()
     if not all_entries:
         raise HTTPException(404, "No ledger data yet")
     start, end = b.from_date or date.min, b.to_date or date.max
@@ -968,14 +984,152 @@ def list_reports(db: Session = Depends(get_db), u: User = Depends(require(FO, AD
 @app.get("/audit")
 def audit_list(limit: int = 100, action: Optional[str] = None, user_id: Optional[int] = None,
                db: Session = Depends(get_db), u: User = Depends(require(AUDITOR, ADMIN))):
+    limit = max(1, min(limit, 5000))
     q = db.query(AuditLog)
     if action:
         q = q.filter(AuditLog.action == action)
     if user_id:
         q = q.filter(AuditLog.user_id == user_id)
-    return [row(a) for a in q.order_by(AuditLog.id.desc()).limit(limit).all()]
+    names = {x.id: x.name for x in db.query(User).all()}          # so the auditor sees names, not ids
+    out = []
+    for a in q.order_by(AuditLog.id.desc()).limit(limit).all():
+        d = row(a)
+        d["user_name"] = names.get(a.user_id) if a.user_id else None
+        out.append(d)
+    return out
 
 
 @app.get("/audit/verify")
 def audit_verify(db: Session = Depends(get_db), u: User = Depends(require(AUDITOR, ADMIN))):
     return audit.verify(db)
+
+
+# ------------------------------------------------------------------ 2) Tax annexure
+@app.get("/tax/annexure")
+def tax_annexure(min_confidence: float = 0.8, db: Session = Depends(get_db),
+                 u: User = Depends(require(AUDITOR, ADMIN, FO))):
+    """Latest tax decision per invoice. Only compliant rows with a cited clause and enough confidence
+    go into the annexure (SRS FR-CT-08); everything else goes to the manual verification list."""
+    pairs = (db.query(TaxDecision, Invoice)
+               .join(Invoice, Invoice.id == TaxDecision.invoice_id)
+               .order_by(TaxDecision.id.desc()).all())
+    seen, included, manual = set(), [], []
+    for t, i in pairs:
+        if i.id in seen:                       # newest decision only
+            continue
+        seen.add(i.id)
+        conf = t.confidence_score or 0.0
+        item = {"invoice_id": i.id, "invoice_number": i.invoice_number, "vendor_name": i.vendor_name,
+                "invoice_date": i.invoice_date, "category": i.category, "total_amount": i.total_amount,
+                "tax_amount": i.tax_amount, "clause_id": t.clause_id, "rate": t.tax_rate,
+                "confidence": round(conf * 100), "status": t.decision_status,
+                "explanation": t.explanation, "kb_version": t.kb_version}
+        if t.decision_status == "compliant" and t.clause_id and conf >= min_confidence:
+            included.append(item)
+        else:
+            if t.decision_status == "non_compliant":
+                item["reason"] = "Tax charged does not match the required rate, so it is not filed."
+            elif not t.clause_id:
+                item["reason"] = "No verified tax clause is available for this invoice: needs manual review."
+            else:
+                item["reason"] = (f"Tax-clause confidence is {item['confidence']}%, "
+                                  f"below the {round(min_confidence * 100)}% annexure threshold.")
+            manual.append(item)
+    return {"kb_version": agents.KB_VERSION, "threshold": min_confidence,
+            "included": included, "manual": manual}
+
+
+# ------------------------------------------------------------------ 3) FinBot (conversational query)
+class ChatIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    question: str = Field(min_length=2, max_length=300)
+
+
+def _find_invoice(db, q: str):
+    low = q.lower()
+    best = None
+    for inv in db.query(Invoice).filter(Invoice.invoice_number.isnot(None)).all():
+        n = (inv.invoice_number or "").strip().lower()
+        if len(n) >= 3 and n in low and (best is None or len(n) > len(best.invoice_number)):
+            best = inv                         # the longest matching number wins
+    if best:
+        return best
+    m = re.search(r"(?:invoice|inv)\s*#?\s*(\d{1,9})\b|#(\d{1,9})\b", low)
+    return db.get(Invoice, int(m.group(1) or m.group(2))) if m else None
+
+
+def _invoice_answer(db, inv):
+    d = invoice_detail(db, inv)
+    total = f"{inv.total_amount:,.2f}" if inv.total_amount is not None else "unknown"
+    parts = [f"Invoice {inv.invoice_number or '#' + str(inv.id)} from {inv.vendor_name or 'an unknown supplier'} "
+             f"(total {total}) is {inv.processing_status}."]
+    if d.get("decision"):
+        parts.append(f"Rule {d['decision']['rule_applied']}: {d['decision']['reason']}")
+    if d.get("tax"):
+        t = d["tax"]
+        parts.append(f"Tax: {t['decision_status']}" +
+                     (f", clause {t['clause_id']} (knowledge base {t['kb_version']})." if t.get("clause_id")
+                      else ", no clause cited."))
+    if d.get("risk"):
+        r = d["risk"]
+        parts.append(f"Risk: score {r['risk_score']} ({r['flag_type']}). {r['explanation']}")
+    if d.get("match"):
+        parts.append(f"Match: {d['match']['match_status']}. {d['match']['details']}")
+    return " ".join(parts), f"Invoice #{inv.id} · stored decision records"
+
+
+def _list_by_status(db, status):
+    items = db.query(Invoice).filter(Invoice.processing_status == status).order_by(Invoice.id.desc()).all()
+    names = ", ".join(f"{i.invoice_number or '#' + str(i.id)} ({i.vendor_name or 'unknown'})" for i in items[:5])
+    return len(items), names
+
+
+@app.post("/chat/query")
+def chat_query(b: ChatIn, db: Session = Depends(get_db), u: User = Depends(require(FO, ADMIN, AUDITOR))):
+    q = b.question.strip()
+    low = q.lower()
+    audit.log(db, u.id, "chat_query", "chat", None, q[:200])
+    NOT_FOUND = {"answer": "Not found in the stored records. Try an invoice number, an audit entry like AUD-12, "
+                           "or ask about blocked invoices, items waiting for review, or tax decisions.",
+                 "sources": "No matching database record"}
+
+    inv = _find_invoice(db, q)
+    if inv:
+        text, src = _invoice_answer(db, inv)
+        return {"answer": text, "sources": src}
+
+    m = re.search(r"\baud(?:it)?(?:\s*entry)?[\s\-#]*(\d+)", low)
+    if m:
+        a = db.get(AuditLog, int(m.group(1)))
+        if not a:
+            return NOT_FOUND
+        d = row(a)
+        who = db.get(User, a.user_id).name if a.user_id else "the system"
+        detail = d.get("details") or d.get("detail") or "no details recorded"
+        return {"answer": f"Audit entry AUD-{a.id}: action '{a.action}' by {who}. Details: {detail}",
+                "sources": f"Audit log · AUD-{a.id}"}
+
+    if "duplicate" in low:
+        n = (db.query(RiskAssessment).filter(RiskAssessment.flag_type == "hard").count())
+        return {"answer": f"{n} invoice assessment(s) carry a hard flag (duplicate invoice, duplicate payment "
+                          f"or blacklisted vendor).", "sources": "Risk assessments"}
+
+    if "block" in low:
+        n, names = _list_by_status(db, "blocked")
+        return {"answer": f"{n} invoice(s) are blocked." + (f" Latest: {names}." if n else ""),
+                "sources": "Invoices · status blocked"}
+
+    if "review" in low or "flag" in low or "pending" in low:
+        n, names = _list_by_status(db, "pending_review")
+        return {"answer": f"{n} invoice(s) are waiting for human review." + (f" Latest: {names}." if n else ""),
+                "sources": "Invoices · status pending_review"}
+
+    if "tax" in low or "vat" in low or "clause" in low or "annexure" in low:
+        rows_ = db.query(TaxDecision.decision_status, func.count(TaxDecision.id)).group_by(TaxDecision.decision_status).all()
+        if not rows_:
+            return NOT_FOUND
+        counts = ", ".join(f"{n} {s}" for s, n in rows_)
+        return {"answer": f"Stored tax decisions: {counts}. Knowledge base version in use: {agents.KB_VERSION}.",
+                "sources": "Tax decisions"}
+
+    return NOT_FOUND
