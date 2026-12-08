@@ -1,7 +1,36 @@
 """Analytics: forecasting (later: Prophet, budget variance)."""
+import logging
 
 
-def forecast(monthly_net: list, horizon: int = 3) -> dict:
+PROPHET_MIN_MONTHS = 12
+
+
+def prophet_forecast(monthly_net: list, horizon: int, months: list | None = None) -> dict:
+    """months: "YYYY-MM" labels matching monthly_net. Without them the months are taken as consecutive."""
+    import pandas as pd
+    from prophet import Prophet
+
+    ds = (pd.to_datetime([m + "-01" for m in months]) if months
+          else pd.date_range("2000-01-01", periods=len(monthly_net), freq="MS"))
+    model = Prophet(yearly_seasonality=len(monthly_net) >= 24, weekly_seasonality=False,
+                    daily_seasonality=False)
+    model.fit(pd.DataFrame({"ds": ds, "y": monthly_net}))
+    future = pd.DataFrame({"ds": pd.date_range(ds[-1] + pd.offsets.MonthBegin(1), periods=horizon, freq="MS")})
+    return {"method": "prophet", "note": "12+ months of history: Prophet model used.",
+            "values": [round(float(v), 2) for v in model.predict(future)["yhat"]]}
+
+
+def forecast(monthly_net: list, horizon: int = 3, months: list | None = None) -> dict:
+    """Prophet when there is enough history; the simple formulas if it is short, missing or fails."""
+    if len(monthly_net) >= PROPHET_MIN_MONTHS:
+        try:
+            return prophet_forecast(monthly_net, horizon, months)
+        except Exception:
+            logging.getLogger(__name__).warning("Prophet failed, using the formula forecast", exc_info=True)
+    return formula_forecast(monthly_net, horizon)
+
+
+def formula_forecast(monthly_net: list, horizon: int = 3) -> dict:
     n = len(monthly_net)
     if n == 0:
         return {"method": "none", "note": "No history yet.", "values": []}

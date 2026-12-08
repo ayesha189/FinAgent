@@ -129,8 +129,8 @@ def gen_report(b: ReportIn, db: Session = Depends(get_db), u: User = Depends(req
     for e in all_entries:
         k = e.entry_date.strftime("%Y-%m")
         months[k] = months.get(k, 0) + (e.amount if e.entry_type == "revenue" else -e.amount)
-    series = [months[k] for k in sorted(months)]
-    fc = analytics.forecast(series)
+    labels = sorted(months)
+    fc = analytics.forecast([months[k] for k in labels], months=labels)
     variance = analytics.budget_variance(
         [(x.month, x.category, x.amount) for x in db.query(Budget).all()],
         [(e.entry_date.strftime("%Y-%m"), e.category, e.amount) for e in all_entries if e.entry_type == "expense"],

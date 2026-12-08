@@ -599,7 +599,7 @@ export function LiveReconcile() {
 type Tab = 'Summary' | 'Profit & loss' | 'Balance sheet' | 'Forecast' | 'Budget';
 
 const METHOD_LABEL: Record<string, string> = {
-    linear_trend: 'Linear trend', moving_average: 'Moving average', seasonal_trend: 'Seasonal trend',
+    linear_trend: 'Linear trend', moving_average: 'Moving average', seasonal_trend: 'Seasonal trend', prophet: 'Prophet',
 };
 
 const label = (k: string) => (k.charAt(0).toUpperCase() + k.slice(1)).replace(/_/g, ' ');
