@@ -30,9 +30,9 @@ async def lifespan(app):
         seed_pw = os.getenv("SEED_PASSWORD")
         if not db.query(User).first() and seed_pw:
             for name, email, role in [
-                ("Ayesha Rauf", os.getenv("ADMIN_EMAIL", "ayesharauf189@gmail.com"), ADMIN),
-                ("Aqsa Ishaq", os.getenv("OFFICER_EMAIL", "aqsaishaq573@gmail.com"), FO),
-                ("Auditor", os.getenv("AUDITOR_EMAIL", "auditor@finagent.local"), AUDITOR)]:
+                ("Ayesha Rauf", os.getenv("ADMIN_EMAIL", "admin@gmail.com"), ADMIN),
+                ("Aqsa Ishaq", os.getenv("OFFICER_EMAIL", "officer@gmail.com"), FO),
+                ("Auditor", os.getenv("AUDITOR_EMAIL", "auditor@gmail.com"), AUDITOR)]:
                 db.add(User(name=name, email=email, password_hash=hash_password(seed_pw), role=role))
         for k, v in DEFAULT_SETTINGS.items():
             if not db.get(Setting, k):
@@ -80,7 +80,7 @@ def health_ollama():
 
 
 @app.get("/db-test")
-def db_test(db: Session = Depends(get_db)):
+def db_test(db: Session = Depends(get_db), u: User = Depends(require(ADMIN))):
     return {"db": db.execute(text("SELECT 1")).scalar()}
 
 
@@ -235,18 +235,53 @@ def me(user: User = Depends(current_user)):
 
 
 # =============================================================== ADMIN (UC-7)
+def _check_password(v: str) -> str:
+    if len(v.encode()) > 72:
+        raise ValueError("Password is too long (72 bytes at most)")
+    if not v.strip():
+        raise ValueError("Password cannot be blank")
+    return v
+
+
 class UserIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     name: str
     email: str
-    password: str
-    role: str
+    password: str = Field(min_length=8)
+    role: Literal["finance_officer", "administrator", "auditor"]
+
+    @field_validator("name")
+    @classmethod
+    def _name(cls, v):
+        return valid_name(v)
+
+    @field_validator("email")
+    @classmethod
+    def _email(cls, v):
+        return valid_email(v)
+
+    @field_validator("password")
+    @classmethod
+    def _password(cls, v):
+        return _check_password(v)
 
 
 class UserPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     name: Optional[str] = None
     role: Optional[str] = None
     status: Optional[str] = None
-    password: Optional[str] = None
+    password: Optional[str] = Field(default=None, min_length=8)
+
+    @field_validator("name")
+    @classmethod
+    def _name(cls, v):
+        return valid_name(v) if v is not None else v
+
+    @field_validator("password")
+    @classmethod
+    def _password(cls, v):
+        return _check_password(v) if v is not None else v
 
 
 @app.get("/admin/users")
@@ -691,7 +726,11 @@ def process_invoice(iid: int, db: Session = Depends(get_db), u: User = Depends(r
                                      Invoice.processing_status.in_(["approved", "paid", "pending_review", "rejected", "blocked"])).all()
     amounts = [p.total_amount for p in prior if p.total_amount]
     dup_q = db.query(Invoice).filter(Invoice.vendor_id == inv.vendor_id, Invoice.id != inv.id,
-                                     Invoice.invoice_number == inv.invoice_number)
+                                     Invoice.invoice_number == inv.invoice_number,
+                                     # only already-processed invoices count as the "original"; a second upload
+                                     # of the same file (still 'extracted') must not flag the first one
+                                     Invoice.processing_status.in_(["approved", "paid", "pending_review",
+                                                                    "rejected", "blocked", "closed"]))
     if inv.category == "utility":   # the same reference number comes every month, so compare the bill date too
         dup_q = dup_q.filter(Invoice.invoice_date == inv.invoice_date)
     risk_ctx = {

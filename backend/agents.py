@@ -104,9 +104,41 @@ def read_text(filename: str, data: bytes, single_pass: bool = False, max_pages: 
         if name.endswith((".png", ".jpg", ".jpeg")):
             from PIL import Image
             return _ocr_image(Image.open(io.BytesIO(data)), single_pass), True
+        if name.endswith(".eml"):
+            return _read_eml(data, single_pass, max_pages)
         return data.decode("utf-8", errors="ignore"), False
     except Exception:
         return "", False  # unreadable -> goes to the manual entry queue
+
+
+_EML_ATTACH_EXT = (".pdf", ".png", ".jpg", ".jpeg", ".txt")
+
+
+def _read_eml(data: bytes, single_pass: bool = False, max_pages: int = 3):
+    """Email: body text plus the text/OCR of PDF / image / txt attachments. Headers (From, Date) are left out
+    on purpose, because 'From:' and 'Date:' lines would be mistaken for the vendor and the invoice date."""
+    from email import policy
+    from email.parser import BytesParser
+    msg = BytesParser(policy=policy.default).parsebytes(data)
+    parts, ocr_used = [], False
+    body = msg.get_body(preferencelist=("plain", "html"))
+    if body is not None:
+        t = body.get_content()
+        if body.get_content_type() == "text/html":
+            t = re.sub(r"(?is)<(script|style).*?</\1>", " ", t)
+            t = re.sub(r"(?i)<br\s*/?>|</(p|div|tr|li|h\d)>", "\n", t)
+            t = re.sub(r"<[^>]+>", " ", t)
+        parts.append(t)
+    for att in msg.iter_attachments():
+        fn = (att.get_filename() or "").lower()
+        if not fn.endswith(_EML_ATTACH_EXT):
+            continue
+        payload = att.get_payload(decode=True)
+        if payload:
+            t, o = read_text(fn, payload, single_pass, max_pages)
+            parts.append(t)
+            ocr_used = ocr_used or o
+    return "\n".join(p for p in parts if p and p.strip()), ocr_used
 
 
 # ---------------------------------------------------------------- Dates
