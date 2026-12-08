@@ -20,3 +20,24 @@ def forecast(monthly_net: list, horizon: int = 3) -> dict:
                 "values": [round(icpt + slope * (n + i) + season[(n + i) % 12], 2) for i in range(horizon)]}
     return {"method": "linear_trend", "note": "6+ months of history: linear trend used.",
             "values": [round(icpt + slope * (n + i), 2) for i in range(horizon)]}
+
+
+def budget_variance(budgets: list, expenses: list, start_month: str, end_month: str) -> list:
+    """budgets: (month, category, amount). expenses: (month, category, amount).
+    Only months that have a budget are compared. Positive variance = under budget."""
+    picked = [b for b in budgets if start_month <= b[0] <= end_month]
+    months = {m for m, _, _ in picked}
+    plan, actual = {}, {}
+    for _, cat, amt in picked:
+        plan[cat] = plan.get(cat, 0) + amt
+    for m, cat, amt in expenses:
+        if m in months:
+            cat = cat.strip().lower()
+            actual[cat] = actual.get(cat, 0) + amt
+    rows = []
+    for cat in sorted(set(plan) | set(actual)):
+        b, a = plan.get(cat, 0), actual.get(cat, 0)
+        status = "no_budget" if cat not in plan else "over" if a > b else "within"
+        rows.append({"category": cat, "budget": b, "actual": a, "variance": b - a,
+                     "used_percent": round(100 * a / b, 1) if b else None, "status": status})
+    return rows

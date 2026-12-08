@@ -4,14 +4,14 @@ from datetime import date
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 import analytics
 import audit
 from agents import explain
 from database import get_db
-from models import User, LedgerEntry, Payment, FinancialReport
+from models import User, LedgerEntry, Payment, FinancialReport, Budget
 from security import FO, ADMIN, AUDITOR, require
 
 router = APIRouter()
@@ -37,6 +37,27 @@ def summary_text(pnl: dict, fc: dict) -> str:
 
 
 # =============================================================== REPORTS & FORECAST (UC-6)
+class BudgetIn(BaseModel):
+    month: str = Field(pattern=r"^\d{4}-(0[1-9]|1[0-2])$")
+    category: str = Field(min_length=1, max_length=50)
+    amount: float = Field(gt=0)
+
+
+@router.post("/budgets")
+def save_budget(b: BudgetIn, db: Session = Depends(get_db), u: User = Depends(require(FO, ADMIN))):
+    """Saving the same month and category again replaces the amount."""
+    cat = b.category.strip().lower()
+    item = db.query(Budget).filter_by(month=b.month, category=cat).first()
+    if item:
+        item.amount = b.amount
+    else:
+        item = Budget(month=b.month, category=cat, amount=b.amount)
+        db.add(item)
+    db.commit()
+    audit.log(db, u.id, "save_budget", "budget", item.id, f"{b.month} {cat} {b.amount}")
+    return {"id": item.id, "month": item.month, "category": item.category, "amount": item.amount}
+
+
 class ReportIn(BaseModel):
     from_date: Optional[date] = None
     to_date: Optional[date] = None
@@ -71,7 +92,12 @@ def gen_report(b: ReportIn, db: Session = Depends(get_db), u: User = Depends(req
         months[k] = months.get(k, 0) + (e.amount if e.entry_type == "revenue" else -e.amount)
     series = [months[k] for k in sorted(months)]
     fc = analytics.forecast(series)
-    content = {"pnl": pnl, "balance_sheet": bs, "forecast": fc, "summary": summary_text(pnl, fc),
+    variance = analytics.budget_variance(
+        [(x.month, x.category, x.amount) for x in db.query(Budget).all()],
+        [(e.entry_date.strftime("%Y-%m"), e.category, e.amount) for e in all_entries if e.entry_type == "expense"],
+        start.strftime("%Y-%m") if b.from_date else "0000-00",
+        end.strftime("%Y-%m") if b.to_date else "9999-99")
+    content = {"budget_variance": variance, "pnl": pnl, "balance_sheet": bs, "forecast": fc, "summary": summary_text(pnl, fc),
                "kb_note": "Figures come from processed ledger entries."}
     period = f"{b.from_date or 'start'} to {b.to_date or 'today'}"
     rep = FinancialReport(report_type="full", period=period, content=json.dumps(content, default=str), generated_by=u.id)

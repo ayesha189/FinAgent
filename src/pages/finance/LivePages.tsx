@@ -596,7 +596,7 @@ export function LiveReconcile() {
 }
 
 // 4) Reports and forecast: POST /reports/generate, POST /ledger
-type Tab = 'Summary' | 'Profit & loss' | 'Balance sheet' | 'Forecast';
+type Tab = 'Summary' | 'Profit & loss' | 'Balance sheet' | 'Forecast' | 'Budget';
 
 const METHOD_LABEL: Record<string, string> = {
     linear_trend: 'Linear trend', moving_average: 'Moving average', seasonal_trend: 'Seasonal trend',
@@ -621,6 +621,18 @@ export function LiveReports() {
             setRep(await api('/reports/generate', { method: 'POST', json }));
         } catch (e) { setError(msg(e)); }
         setBusy(false);
+    }
+
+    const [bg, setBg] = useState({ month: '', category: 'goods', amount: '' });
+    const [bgMsg, setBgMsg] = useState<string | null>(null);
+
+    async function saveBudget() {
+        setBgMsg(null); setError(null);
+        try {
+            await api('/budgets', { method: 'POST', json: { ...bg, amount: Number(bg.amount) } });
+            setBgMsg('Budget saved. Generate the report again to see the variance.');
+            setBg({ ...bg, amount: '' });
+        } catch (e) { setError(msg(e)); }
     }
 
     async function addLedger() {
@@ -665,12 +677,22 @@ export function LiveReports() {
                     </div>
                     {leMsg && <p style={{ fontSize: 12, color: 'var(--green)' }}>{leMsg}</p>}
                 </details>
+                <details style={{ marginTop: 12 }}>
+                    <summary style={{ cursor: 'pointer', fontSize: 12.5 }}>Set a monthly expense budget</summary>
+                    <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'flex-end', marginTop: 10 }}>
+                        <label className="field"><span>Month</span><div><input type="month" value={bg.month} onChange={(e) => setBg({ ...bg, month: e.target.value })} /></div></label>
+                        <label className="field"><span>Category</span><div><input value={bg.category} onChange={(e) => setBg({ ...bg, category: e.target.value })} /></div></label>
+                        <label className="field"><span>Budget amount</span><div><input value={bg.amount} onChange={(e) => setBg({ ...bg, amount: e.target.value })} /></div></label>
+                        <Btn onClick={saveBudget} disabled={!bg.month || !bg.category || !bg.amount}>Save budget</Btn>
+                    </div>
+                    {bgMsg && <p style={{ fontSize: 12, color: 'var(--green)' }}>{bgMsg}</p>}
+                </details>
             </div>
 
             {!rep ? <p style={{ fontSize: 13 }}>Press “Generate report” to see the figures.</p> : (
                 <>
                     <div className="report-tabs">
-                        {(['Summary', 'Profit & loss', 'Balance sheet', 'Forecast'] as Tab[]).map((t) => (
+                        {(['Summary', 'Profit & loss', 'Balance sheet', 'Forecast', 'Budget'] as Tab[]).map((t) => (
                             <button key={t} type="button" className={tab === t ? 'active' : ''} onClick={() => setTab(t)}>{t}</button>
                         ))}
                     </div>
@@ -712,6 +734,24 @@ export function LiveReports() {
                                 </tbody>
                             </table>
                             <p style={{ fontSize: 11.5, color: 'var(--muted)', padding: '8px 12px' }}>{bs.note}</p></div></div>
+                    )}
+
+                    {tab === 'Budget' && (
+                        <div className="statement-panel"><div className="statement-table-wrapper">
+                            <table className="statement-table">
+                                <thead><tr><th>Category</th><th>Budget</th><th>Actual</th><th>Variance</th><th>Status</th></tr></thead>
+                                <tbody>
+                                    {(rep.budget_variance ?? []).map((r: any) => (
+                                        <tr key={r.category}>
+                                            <td>{r.category}</td><td>{money(r.budget)}</td><td>{money(r.actual)}</td>
+                                            <td style={{ color: r.variance >= 0 ? 'var(--green)' : '#9b1c1c' }}>{money(r.variance)}</td>
+                                            <td>{r.status === 'over' ? 'Over budget' : r.status === 'within' ? `Within (${r.used_percent}% used)` : 'No budget set'}</td>
+                                        </tr>
+                                    ))}
+                                </tbody>
+                            </table>
+                            {!rep.budget_variance?.length && <p style={{ fontSize: 12.5, padding: '8px 12px' }}>No budget for this period. Set one above, then generate the report again.</p>}
+                        </div></div>
                     )}
 
                     {tab === 'Forecast' && (
