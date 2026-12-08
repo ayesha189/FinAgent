@@ -44,10 +44,14 @@ async def lifespan(app):
 
 app = FastAPI(title="FinAgent Backend", lifespan=lifespan)
 app.add_middleware(
-       CORSMiddleware,
-       allow_origins=["http://localhost:3000", "http://localhost:5173"],
-       allow_methods=["*"],
-       allow_headers=["*"],
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:3000",
+        "http://localhost:5173",
+        os.getenv("FRONTEND_URL", "http://localhost:3000").rstrip("/"),
+    ],
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 app.include_router(reporting.router)
 
