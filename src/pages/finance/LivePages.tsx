@@ -602,6 +602,11 @@ const METHOD_LABEL: Record<string, string> = {
     linear_trend: 'Linear trend', moving_average: 'Moving average', seasonal_trend: 'Seasonal trend',
 };
 
+const label = (k: string) => (k.charAt(0).toUpperCase() + k.slice(1)).replace(/_/g, ' ');
+
+const toggleBtn = { display: 'inline-block', cursor: 'pointer', fontSize: 12.5, fontWeight: 600, padding: '9px 16px',
+    border: '1px solid #0b3d78', borderRadius: 4, color: '#0b3d78', background: '#fff' } as const;
+
 export function LiveReports() {
     const [from, setFrom] = useState('');
     const [to, setTo] = useState('');
@@ -635,6 +640,18 @@ export function LiveReports() {
         } catch (e) { setError(msg(e)); }
     }
 
+    const [ob, setOb] = useState({ section: 'asset', name: '', amount: '' });
+    const [obMsg, setObMsg] = useState<string | null>(null);
+
+    async function saveOpening() {
+        setObMsg(null); setError(null);
+        try {
+            await api('/opening-balances', { method: 'POST', json: { ...ob, amount: Number(ob.amount) } });
+            setObMsg('Opening balance saved. Generate the report again to include it.');
+            setOb({ ...ob, name: '', amount: '' });
+        } catch (e) { setError(msg(e)); }
+    }
+
     async function addLedger() {
         setLeMsg(null); setError(null);
         try {
@@ -665,7 +682,7 @@ export function LiveReports() {
                     <Btn kind="primary" onClick={generate} disabled={busy}>{busy ? 'Generating...' : 'Generate report'}</Btn>
                 </div>
                 <details style={{ marginTop: 12 }}>
-                    <summary style={{ cursor: 'pointer', fontSize: 12.5 }}>Add a ledger entry (revenue or expense)</summary>
+                    <summary style={toggleBtn}>+ Add a ledger entry (revenue or expense)</summary>
                     <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'flex-end', marginTop: 10 }}>
                         <label className="field"><span>Date</span><div><input type="date" value={le.entry_date} onChange={(e) => setLe({ ...le, entry_date: e.target.value })} /></div></label>
                         <label className="field"><span>Type</span><div>
@@ -678,7 +695,7 @@ export function LiveReports() {
                     {leMsg && <p style={{ fontSize: 12, color: 'var(--green)' }}>{leMsg}</p>}
                 </details>
                 <details style={{ marginTop: 12 }}>
-                    <summary style={{ cursor: 'pointer', fontSize: 12.5 }}>Set a monthly expense budget</summary>
+                    <summary style={toggleBtn}>+ Set a monthly expense budget</summary>
                     <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'flex-end', marginTop: 10 }}>
                         <label className="field"><span>Month</span><div><input type="month" value={bg.month} onChange={(e) => setBg({ ...bg, month: e.target.value })} /></div></label>
                         <label className="field"><span>Category</span><div><input value={bg.category} onChange={(e) => setBg({ ...bg, category: e.target.value })} /></div></label>
@@ -686,6 +703,18 @@ export function LiveReports() {
                         <Btn onClick={saveBudget} disabled={!bg.month || !bg.category || !bg.amount}>Save budget</Btn>
                     </div>
                     {bgMsg && <p style={{ fontSize: 12, color: 'var(--green)' }}>{bgMsg}</p>}
+                </details>
+                <details style={{ marginTop: 12 }}>
+                    <summary style={toggleBtn}>+ Set an opening balance (equipment, inventory, loan...)</summary>
+                    <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'flex-end', marginTop: 10 }}>
+                        <label className="field"><span>Section</span><div>
+                            <select value={ob.section} onChange={(e) => setOb({ ...ob, section: e.target.value })}>
+                                <option value="asset">Asset</option><option value="liability">Liability</option></select></div></label>
+                        <label className="field"><span>Name</span><div><input value={ob.name} onChange={(e) => setOb({ ...ob, name: e.target.value })} /></div></label>
+                        <label className="field"><span>Amount</span><div><input value={ob.amount} onChange={(e) => setOb({ ...ob, amount: e.target.value })} /></div></label>
+                        <Btn onClick={saveOpening} disabled={!ob.name || !ob.amount}>Save balance</Btn>
+                    </div>
+                    {obMsg && <p style={{ fontSize: 12, color: 'var(--green)' }}>{obMsg}</p>}
                 </details>
             </div>
 
@@ -727,9 +756,18 @@ export function LiveReports() {
                                 <thead><tr><th>Item</th><th>Amount</th></tr></thead>
                                 <tbody>
                                     <tr className="section-header"><td colSpan={2}>Assets</td></tr>
-                                    <tr><td>Cash</td><td>{money(bs.assets.cash)}</td></tr>
+                                    {Object.entries(bs.assets as Record<string, number>).map(([k, v]) => (
+                                        <tr key={k}><td>{label(k)}</td><td>{money(v)}</td></tr>
+                                    ))}
+                                    <tr className="subtotal-row"><td>Total assets</td><td>{money(bs.total_assets)}</td></tr>
                                     <tr className="section-header"><td colSpan={2}>Liabilities</td></tr>
-                                    <tr><td>Accounts payable (issued, not yet reconciled)</td><td>{money(bs.liabilities.accounts_payable)}</td></tr>
+                                    {Object.entries(bs.liabilities as Record<string, number>).map(([k, v]) => (
+                                        <tr key={k}><td>{label(k)}</td><td>{money(v)}</td></tr>
+                                    ))}
+                                    <tr className="subtotal-row"><td>Total liabilities</td><td>{money(bs.total_liabilities)}</td></tr>
+                                    <tr className="section-header"><td colSpan={2}>Equity</td></tr>
+                                    <tr><td>Opening capital</td><td>{money(bs.equity_breakdown.opening_capital)}</td></tr>
+                                    <tr><td>Retained earnings</td><td>{money(bs.equity_breakdown.retained_earnings)}</td></tr>
                                     <tr className="total-row"><td>Equity</td><td>{money(bs.equity)}</td></tr>
                                 </tbody>
                             </table>
