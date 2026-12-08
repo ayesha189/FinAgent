@@ -23,11 +23,37 @@ const titles: Record<string, string> = {
   "/auditor/finbot": "FinBot",
 };
 
+const ROLE_LABEL: Record<string, string> = {
+  auditor: "Auditor",
+  finance_officer: "Finance Officer",
+  administrator: "Administrator",
+};
+
+/** Name and role of the logged-in user, saved by the login page. */
+function currentUser() {
+  const name = (localStorage.getItem("finagent_name") ?? "").trim() || "User";
+  const role = localStorage.getItem("finagent_role") ?? "auditor";
+  const initials =
+    name
+      .split(/\s+/)
+      .filter(Boolean)
+      .slice(0, 2)
+      .map((w) => w[0]!.toUpperCase())
+      .join("") || "U";
+  return { name, initials, roleLabel: ROLE_LABEL[role] ?? "Auditor" };
+}
+
+const clearSession = () =>
+  ["finagent_token", "finagent_role", "finagent_name", "finagent_is_primary"].forEach((k) =>
+    localStorage.removeItem(k),
+  );
+
 export function AuditorShell() {
   const { pathname } = useLocation();
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
   const profileRef = useRef<HTMLDivElement>(null);
+  const user = currentUser();
 
   useEffect(() => {
     setDrawerOpen(false);
@@ -55,7 +81,7 @@ export function AuditorShell() {
           />
           <div><strong><span>Fin</span>Agent</strong><small>Intelligent finance</small></div>
         </NavLink>
-        <div className="workspace"><span>NC</span><div><small>Workspace</small><strong>North & Coast Ltd.</strong></div></div>
+        <div className="workspace"><span>FA</span><div><small>Workspace</small><strong>FinAgent</strong></div></div>
         <nav aria-label="Auditor navigation">
           <div className="nav-group">
             <p>Audit & Assurance</p>
@@ -74,7 +100,7 @@ export function AuditorShell() {
             ))}
           </div>
         </nav>
-        <div className="sidebar-profile"><span className="avatar">JL</span><div><strong>Jonas Lind</strong><small>Auditor</small></div></div>
+        <div className="sidebar-profile"><span className="avatar">{user.initials}</span><div><strong>{user.name}</strong><small>{user.roleLabel}</small></div></div>
       </aside>
 
       <div className="app-main">
@@ -84,10 +110,10 @@ export function AuditorShell() {
           <div className="topbar-actions">
             <div className="profile-wrap" ref={profileRef}>
               <button className="profile-button" onClick={() => setProfileOpen(!profileOpen)} type="button">
-                <span className="avatar">JL</span><span><strong>Jonas Lind</strong><small>Auditor</small></span><Icon name="chevron" size={15} />
+                <span className="avatar">{user.initials}</span><span><strong>{user.name}</strong><small>{user.roleLabel}</small></span><Icon name="chevron" size={15} />
               </button>
               {profileOpen && <div className="popover profile-menu auditor-account-menu">
-                <NavLink className="auditor-logout-option" to="/login">
+                <NavLink className="auditor-logout-option" to="/login" onClick={clearSession}>
                   <Icon name="logout" size={16} />Sign Out
                 </NavLink>
               </div>}

@@ -25,7 +25,7 @@ const ErrorBox = ({ text }: { text: string | null }) =>
     ) : null;
 const msg = (e: unknown) => (e instanceof Error ? e.message : 'Something went wrong');
 const toneOf = (s: string): Tone =>
-    ['approved', 'paid', 'matched', 'compliant', 'none'].includes(s) ? 'success'
+    ['approved', 'paid', 'matched', 'not_required','compliant', 'none'].includes(s) ? 'success'
         : ['blocked', 'rejected', 'non_compliant', 'hard', 'mismatch', 'amount_mismatch',
             'missing_po', 'missing_grn', 'uncertain', 'soft'].includes(s) ? 'warning'
             : 'info';
@@ -214,6 +214,7 @@ export function LiveInvoice() {
                                     onChange={(e) => { setCategory(e.target.value); setDirty(true); }}>
                                     <option value="goods">Goods</option>
                                     <option value="services">Services</option>
+                                    <option value="utility">Utility bill</option>
                                 </select>
                             </div>
                         </label>
@@ -233,8 +234,9 @@ export function LiveInvoice() {
                                     <h3>{result.status === 'approved' ? 'Approved for payment'
                                         : result.status === 'pending_review' ? 'Sent to review queue'
                                             : result.status === 'blocked' ? 'Blocked'
-                                                : result.status === 'stuck' ? 'Stuck, retry from the Review queue'
-                                                    : result.status}</h3></div>
+                                                : result.status === 'closed' ? 'Nothing payable, closed'
+                                                    : result.status === 'stuck' ? 'Stuck, retry from the Review queue'
+                                                        : result.status}</h3></div>
                                 <Badge tone={toneOf(result.status)}>{result.status}</Badge>
                             </div>
 
@@ -494,6 +496,8 @@ export function LiveReconcile() {
     const fileRef = useRef<HTMLInputElement>(null);
     const [rows, setRows] = useState<any[]>([]);
     const [summary, setSummary] = useState<Record<string, number> | null>(null);
+    // Extra info from the upload response: rows skipped as already imported, and parser notes (OCR / sign guesses).
+    const [info, setInfo] = useState<{ skipped: number; notes: string[] } | null>(null);
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState<string | null>(null);
     const [mail, setMail] = useState<any>(null);
@@ -505,12 +509,13 @@ export function LiveReconcile() {
     useEffect(() => { load(); }, []);
 
     async function onFile(file: File) {
-        setBusy(true); setError(null); setMail(null);
+        setBusy(true); setError(null); setMail(null); setSummary(null); setInfo(null);
         try {
             const fd = new FormData();
             fd.append('file', file);
             const r = await api('/reconciliation/upload', { method: 'POST', form: fd });
-            setSummary(r.summary);
+            setSummary(r.summary ?? {});
+            setInfo({ skipped: r.skipped ?? 0, notes: r.notes ?? [] });
             await load();
         } catch (e) { setError(msg(e)); }
         setBusy(false);
@@ -522,6 +527,19 @@ export function LiveReconcile() {
         catch (e) { setError(msg(e)); }
     }
 
+    // mailto: only works if the computer has a default email app. Webmail links work in any browser.
+    const mailTo: string = mail
+        ? (mail.to ?? (mail.mailto ? decodeURIComponent(String(mail.mailto).slice(7).split('?')[0]) : ''))
+        : '';
+    const gmailUrl = mail
+        ? `https://mail.google.com/mail/?view=cm&fs=1&to=${encodeURIComponent(mailTo)}` +
+          `&su=${encodeURIComponent(mail.subject)}&body=${encodeURIComponent(mail.body)}`
+        : '';
+    const outlookUrl = mail
+        ? `https://outlook.live.com/mail/0/deeplink/compose?to=${encodeURIComponent(mailTo)}` +
+          `&subject=${encodeURIComponent(mail.subject)}&body=${encodeURIComponent(mail.body)}`
+        : '';
+
     const label: Record<string, string> = {
         matched: 'Matched', amount_mismatch: 'Amount mismatch',
         unmatched_bank: 'Not in our records', unmatched_ledger: 'Not on bank statement',
@@ -531,23 +549,52 @@ export function LiveReconcile() {
     return (
         <div className="page page-enter">
             <section className="opening compact-opening">
-                <div>
-                    <p>Match the bank statement with issued vouchers. CSV columns needed: date, description, amount, reference. Use a minus amount for payments made (e.g. -11800) and a plus amount for money received.</p>
+                <div style={{ maxWidth: 640 }}>
+                    <p style={{ margin: 0 }}>Match your bank statement with issued vouchers. Upload a CSV, Excel, PDF or a scan.</p>
+                    <details style={{ marginTop: 8 }}>
+                        <summary style={{ cursor: 'pointer', fontSize: 12.5, color: 'var(--muted)' }}>File format help</summary>
+                        <ul style={{ margin: '8px 0 0', paddingLeft: 18, fontSize: 12.5, lineHeight: 1.6, color: 'var(--muted)' }}>
+                            <li>CSV / Excel columns: date, description, amount (or debit and credit), reference.</li>
+                            <li>Payments made are negative (e.g. -11800). Money received is positive.</li>
+                            <li>PDF / scan: each transaction line needs a date and an amount with 2 decimals.</li>
+                        </ul>
+                    </details>
                 </div>
-                <Btn kind="primary" onClick={() => fileRef.current?.click()} disabled={busy}>{busy ? 'Importing...' : 'Import statement'}</Btn>
+                <div style={{ flexShrink: 0, whiteSpace: 'nowrap' }}>
+                    <Btn kind="primary" onClick={() => fileRef.current?.click()} disabled={busy}>{busy ? 'Importing...' : 'Import statement'}</Btn>
+                </div>
             </section>
-            <input ref={fileRef} type="file" accept=".csv" style={{ display: 'none' }}
+            <input ref={fileRef} type="file" accept=".csv,.xlsx,.pdf,.png,.jpg,.jpeg" style={{ display: 'none' }}
                 onChange={(e) => { const f = e.target.files?.[0]; if (f) onFile(f); e.target.value = ''; }} />
 
             <ErrorBox text={error} />
 
-            {summary && (
+            {summary && Object.keys(summary).length > 0 && (
                 <div style={{ margin: '0 0 14px', display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                     {Object.entries(summary).map(([k, v]) => (
                         <Badge key={k} tone={toneOf(k)}>{label[k] ?? k}: {v}</Badge>
                     ))}
                 </div>
             )}
+
+            {info && (() => {
+                const nothingNew = !summary || Object.keys(summary).length === 0;
+                const notes = nothingNew ? [] : info.notes;     // OCR notes only matter when rows were added
+                if (info.skipped === 0 && notes.length === 0) return null;
+                return (
+                    <div role="status" style={{
+                        margin: '0 0 14px', padding: '10px 14px', border: '1px solid #e0c98a',
+                        background: '#fff8e6', color: '#7a5a00', borderRadius: 4, fontSize: 12.5, lineHeight: 1.55
+                    }}>
+                        {info.skipped > 0 && (
+                            <div>{nothingNew
+                                ? `Nothing new to import: all ${info.skipped} row(s) were already imported.`
+                                : `${info.skipped} row(s) were already imported and skipped.`}</div>
+                        )}
+                        {notes.map((n, i) => <div key={i}>{n}</div>)}
+                    </div>
+                );
+            })()}
 
             <div className="panel">
                 <div className="panel-heading"><div><span className="eyebrow">Results</span><h3>Reconciliation records</h3></div>
@@ -585,7 +632,9 @@ export function LiveReconcile() {
                         <div className="modal-footer">
                             <Btn onClick={() => { navigator.clipboard.writeText(`${mail.subject}\n\n${mail.body}`); setCopied(true); }}>
                                 {copied ? 'Copied' : 'Copy draft'}</Btn>
-                            {mail.mailto && <a className="action action-secondary" href={mail.mailto}>Open in email app</a>}
+                            <a className="action action-secondary" href={gmailUrl} target="_blank" rel="noreferrer">Open in Gmail</a>
+                            <a className="action action-secondary" href={outlookUrl} target="_blank" rel="noreferrer">Open in Outlook</a>
+                            {mail.mailto && <a className="action action-quiet" href={mail.mailto}>Email app</a>}
                             <Btn kind="primary" onClick={() => setMail(null)}>Close</Btn>
                         </div>
                     </div>
