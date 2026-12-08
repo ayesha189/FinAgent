@@ -13,6 +13,7 @@ import audit
 import uuid
 import uploads
 import agents
+import reporting
 from database import Base, engine, get_db, SessionLocal
 from models import *
 from security import (FO, ADMIN, AUDITOR, hash_password, check_password,
@@ -48,6 +49,7 @@ app.add_middleware(
        allow_methods=["*"],
        allow_headers=["*"],
 )
+app.include_router(reporting.router)
 
 
 def get_settings(db):
@@ -71,7 +73,7 @@ def row(obj):
 
 @app.get("/")
 def home():
-    return {"message": "Backend chal raha hai"}
+    return {"service": "FinAgent API", "status": "running", "version": "1.0.0"}
 
 
 @app.get("/health/ollama")
@@ -882,6 +884,7 @@ async def reconcile_upload(file: UploadFile = File(...), db: Session = Depends(g
                              amount=b["amount"], description=b["description"])
         db.add(bt); db.flush()
         bank_ids[idx] = bt.id
+        reporting.post_bank_credit(db, bt)
     for r in results:
         db.add(Reconciliation(payment_id=r["payment_id"], bank_transaction_id=bank_ids.get(r["bank_index"]),
                               match_status=r["status"], discrepancy_amount=r["discrepancy"]))
@@ -929,55 +932,6 @@ def dispute(b: DisputeIn, db: Session = Depends(get_db), u: User = Depends(requi
     mail = agents.draft_dispute(inv.vendor_name, inv.invoice_number, pay.amount, bank_amt, vendor.contact_email or "")
     audit.log(db, u.id, "draft_dispute_email", "reconciliation", r.id)
     return mail
-
-
-# =============================================================== REPORTS & FORECAST (UC-6)
-class ReportIn(BaseModel):
-    from_date: Optional[date] = None
-    to_date: Optional[date] = None
-
-
-@app.post("/reports/generate")
-def gen_report(b: ReportIn, db: Session = Depends(get_db), u: User = Depends(require(FO, ADMIN, AUDITOR))):
-    all_entries = db.query(LedgerEntry).all()
-    if not all_entries:
-        raise HTTPException(404, "No ledger data yet")
-    start, end = b.from_date or date.min, b.to_date or date.max
-    ent = [e for e in all_entries if start <= e.entry_date <= end]
-    if not ent:
-        raise HTTPException(404, "No data for this period")
-    rev = sum(e.amount for e in ent if e.entry_type == "revenue")
-    exp = sum(e.amount for e in ent if e.entry_type == "expense")
-    by_cat = {}
-    for e in ent:
-        if e.entry_type == "expense":
-            by_cat[e.category] = by_cat.get(e.category, 0) + e.amount
-    pnl = {"revenue": rev, "expenses": exp, "expenses_by_category": by_cat, "net_profit": rev - exp}
-    # simplified balance sheet: cash = revenue - paid expenses; payables = issued-but-unreconciled vouchers
-    paid = sum(p.amount for p in db.query(Payment).filter_by(payment_status="reconciled").all())
-    payable = sum(p.amount for p in db.query(Payment).filter_by(payment_status="issued").all())
-    cash = rev - paid
-    bs = {"assets": {"cash": cash}, "liabilities": {"accounts_payable": payable},
-          "equity": cash - payable, "note": "Simplified balance sheet"}
-    months = {}
-    for e in all_entries:
-        k = e.entry_date.strftime("%Y-%m")
-        months[k] = months.get(k, 0) + (e.amount if e.entry_type == "revenue" else -e.amount)
-    series = [months[k] for k in sorted(months)]
-    fc = agents.forecast(series)
-    content = {"pnl": pnl, "balance_sheet": bs, "forecast": fc, "summary": agents.summary_text(pnl, fc),
-               "kb_note": "Figures come from processed ledger entries."}
-    period = f"{b.from_date or 'start'} to {b.to_date or 'today'}"
-    rep = FinancialReport(report_type="full", period=period, content=json.dumps(content, default=str), generated_by=u.id)
-    db.add(rep); db.commit()
-    audit.log(db, u.id, "generate_report", "report", rep.id, period)
-    return {"report_id": rep.id, "generated_at": rep.generated_at, "period": period, **content}
-
-
-@app.get("/reports")
-def list_reports(db: Session = Depends(get_db), u: User = Depends(require(FO, ADMIN, AUDITOR))):
-    return [{"id": r.id, "period": r.period, "generated_at": r.generated_at,
-             "content": json.loads(r.content)} for r in db.query(FinancialReport).order_by(FinancialReport.id.desc()).all()]
 
 
 # =============================================================== AUDIT TRAIL (UC-8)

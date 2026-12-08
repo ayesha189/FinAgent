@@ -9,7 +9,7 @@ from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import csv
-import agents  # noqa: E402
+import analytics  # noqa: E402
 
 
 def series_from_ledger(path):
@@ -48,7 +48,7 @@ def backtest(series, horizon=3, folds=6):
         cut = len(series) - horizon - (folds - 1 - k)
         if cut < 3: continue
         hist, actual = series[:cut], series[cut:cut + horizon]
-        pred = agents.forecast(hist, horizon)["values"]
+        pred = analytics.forecast(hist, horizon)["values"]
         out.append(wape(actual, pred))
         naive_out.append(wape(actual, [hist[-1]] * horizon))   # "same as last month" baseline
     return out, naive_out
