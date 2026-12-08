@@ -185,6 +185,22 @@ class FinancialReport(Base):
     generated_by: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id"))
     generated_at: Mapped[datetime] = mapped_column(DateTime, default=now)
     
+class Budget(Base):
+    __tablename__ = "budgets"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    month: Mapped[str] = mapped_column(String(7))  # YYYY-MM
+    category: Mapped[str] = mapped_column(String(50))
+    amount: Mapped[float] = mapped_column(Float)
+
+
+class OpeningBalance(Base):
+    __tablename__ = "opening_balances"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    section: Mapped[str] = mapped_column(String(10))  # asset | liability
+    name: Mapped[str] = mapped_column(String(50))
+    amount: Mapped[float] = mapped_column(Float)
+
+
 class VendorTemplate(Base):
     __tablename__ = "vendor_templates"
     id: Mapped[int] = mapped_column(primary_key=True)

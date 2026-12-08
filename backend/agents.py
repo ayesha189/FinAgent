@@ -1088,36 +1088,3 @@ def arbitrate(res, stuck, amount, approval_limit):
     if amount > approval_limit:
         return "R4b_high_value_gate", "human_review", f"Amount {amount:,.0f} exceeds approval limit {approval_limit:,.0f}."
     return "R5_auto_approve", "approved", "Tax valid, risk low, three-way match OK."
-
-
-# ---------------------------------------------------------------- Analytics & Reporting
-def forecast(monthly_net: list, horizon: int = 3) -> dict:
-    n = len(monthly_net)
-    if n == 0:
-        return {"method": "none", "note": "No history yet.", "values": []}
-    if n < 6:
-        avg = sum(monthly_net[-3:]) / len(monthly_net[-3:])
-        return {"method": "moving_average", "note": "Less than 6 months of history: simple trend used.",
-                "values": [round(avg, 2)] * horizon}
-    xs = list(range(n))
-    mx, my = sum(xs) / n, sum(monthly_net) / n
-    slope = sum((x - mx) * (y - my) for x, y in zip(xs, monthly_net)) / sum((x - mx) ** 2 for x in xs)
-    icpt = my - slope * mx
-    if n >= 24:  # two full years: add a month-of-year seasonal adjustment on top of the trend
-        resid = [y - (icpt + slope * x) for x, y in zip(xs, monthly_net)]
-        season = [sum(resid[m::12]) / len(resid[m::12]) for m in range(12)]
-        return {"method": "seasonal_trend", "note": "24+ months of history: linear trend plus yearly seasonality.",
-                "values": [round(icpt + slope * (n + i) + season[(n + i) % 12], 2) for i in range(horizon)]}
-    return {"method": "linear_trend", "note": "6+ months of history: linear trend used.",
-            "values": [round(icpt + slope * (n + i), 2) for i in range(horizon)]}
-
-
-def summary_text(pnl: dict, fc: dict) -> str:
-    verdict = "profit" if pnl["net_profit"] >= 0 else "loss"
-    txt = (f"For this period revenue was PKR {pnl['revenue']:,.0f} and expenses were PKR "
-           f"{pnl['expenses']:,.0f}, giving a net {verdict} of PKR {abs(pnl['net_profit']):,.0f}.")
-    if fc["values"]:
-        txt += (f" Forecast ({fc['method']}) for the next month: PKR {fc['values'][0]:,.0f} net cash flow."
-                f" {fc['note']}")
-    text, _ = explain("Write a short management summary of these figures: " + txt, txt)
-    return text
