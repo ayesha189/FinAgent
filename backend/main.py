@@ -73,7 +73,7 @@ def row(obj):
 
 @app.get("/")
 def home():
-    return {"message": "Backend chal raha hai"}
+    return {"service": "FinAgent API", "status": "running", "version": "1.0.0"}
 
 
 @app.get("/health/ollama")
