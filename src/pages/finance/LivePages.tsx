@@ -864,19 +864,34 @@ export function LiveReports() {
 // 5) Due soon / overdue panel (GET /invoices/due-soon)
 export function DueSoonPanel() {
     const [items, setItems] = useState<any[]>([]);
+    const [noDue, setNoDue] = useState<any[]>([]);
+    const [dates, setDates] = useState<Record<number, string>>({});
+    const [savingId, setSavingId] = useState<number | null>(null);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState<string | null>(null);
 
     async function load() {
-        try { setItems(await api('/invoices/due-soon?days=7')); setError(null); }
+        try {
+            const [due, none] = await Promise.all([api('/invoices/due-soon?days=7'), api('/invoices/no-due-date')]);
+            setItems(due); setNoDue(none); setError(null);
+        }
         catch (e) { setError(msg(e)); }
         setLoading(false);
     }
     useEffect(() => { load(); }, []);
 
+    async function saveDue(id: number) {
+        if (!dates[id]) return;
+        setSavingId(id); setError(null);
+        try { await api(`/invoices/${id}/due-date`, { method: 'PATCH', json: { due_date: dates[id] } }); await load(); }
+        catch (e) { setError(msg(e)); }
+        setSavingId(null);
+    }
+
     const overdueCount = items.filter((i) => i.overdue).length;
 
     return (
+        <>
         <section className="panel transactions" style={{ marginBottom: 16 }}>
             <div className="panel-heading">
                 <div><span className="eyebrow">Payments</span><h3>Due soon and overdue</h3></div>
@@ -914,5 +929,380 @@ export function DueSoonPanel() {
                 </div>
             )}
         </section>
+        {noDue.length > 0 && (
+            <section className="panel transactions" style={{ marginBottom: 16 }}>
+                <div className="panel-heading">
+                    <div><span className="eyebrow">Action needed</span><h3>No due date</h3></div>
+                    <Badge tone="warning">{noDue.length} to set</Badge>
+                </div>
+                <div style={{ padding: '0 30px 16px', fontSize: 12.5 }}>
+                    These unpaid invoices have no due date, so they cannot show as due soon or overdue above. Add a date to track them.
+                </div>
+                <div className="table">
+                    <div className="table-row table-head">
+                        <span>Supplier</span>
+                        <span>Reference</span>
+                        <span>Due date</span>
+                        <span></span>
+                        <span>Amount</span>
+                    </div>
+                    {noDue.map((it) => (
+                        <div key={it.id} className="table-row">
+                            <strong>{it.vendor_name ?? 'Unknown supplier'}</strong>
+                            <span>{it.invoice_number ?? `#${it.id}`}</span>
+                            <span>
+                                <input type="date" value={dates[it.id] ?? ''}
+                                    style={{ ...FIELD_INPUT, width: 150, padding: '5px 8px', fontSize: 12.5, minHeight: 0, height: 32 }}
+                                    onChange={(e) => setDates({ ...dates, [it.id]: e.target.value })} />
+                            </span>
+                            <span>
+                                <Btn kind="secondary" onClick={() => saveDue(it.id)}
+                                    disabled={!dates[it.id] || savingId === it.id}>Save date</Btn>
+                            </span>
+                            <strong>{it.total_amount == null ? '-' : money(it.total_amount)}</strong>
+                        </div>
+                    ))}
+                </div>
+            </section>
+        )}
+        </>
+    );
+}
+
+// 6) Payment files: SHA-256 tamper check (GET /payments)
+const INTEGRITY: Record<string, { label: string; tone: Tone }> = {
+    verified: { label: 'Verified', tone: 'success' },
+    tampered: { label: 'Tampered', tone: 'warning' },
+    missing: { label: 'File missing', tone: 'warning' },
+};
+
+export function PaymentIntegrityPanel() {
+    const [items, setItems] = useState<any[]>([]);
+    const [loading, setLoading] = useState(true);
+    const [error, setError] = useState<string | null>(null);
+
+    async function load() {
+        setLoading(true);
+        try { setItems(await api('/payments')); setError(null); }
+        catch (e) { setError(msg(e)); }
+        setLoading(false);
+    }
+    useEffect(() => { load(); }, []);
+
+    const bad = items.filter((p) => p.integrity !== 'verified').length;
+
+    return (
+        <section className="panel transactions" style={{ marginBottom: 16 }}>
+            <div className="panel-heading">
+                <div><span className="eyebrow">Payments</span><h3>Payment file integrity</h3></div>
+                <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
+                    {!loading && items.length > 0 && (bad > 0
+                        ? <Badge tone="warning">{bad} need attention</Badge>
+                        : <Badge tone="success">All verified</Badge>)}
+                    <Btn kind="quiet" onClick={load} disabled={loading}>Re-check</Btn>
+                </div>
+            </div>
+            {error && <div style={{ padding: '0 30px' }}><ErrorBox text={error} /></div>}
+            {loading ? <p style={{ margin: 0, padding: '16px 30px' }}>Checking files...</p> : items.length === 0 ? (
+                <p style={{ margin: 0, padding: '16px 30px', fontSize: 12.5 }}>No payment files have been issued yet.</p>
+            ) : (
+                <div className="table">
+                    <div className="table-row table-head">
+                        <span>Voucher</span>
+                        <span>Supplier</span>
+                        <span>SHA-256</span>
+                        <span>Amount</span>
+                        <span>File check</span>
+                    </div>
+                    {items.map((p) => {
+                        const st = INTEGRITY[p.integrity] ?? { label: p.integrity, tone: 'info' as Tone };
+                        return (
+                            <div key={p.id} className="table-row">
+                                <strong>{p.voucher_number}</strong>
+                                <span>{p.vendor_name ?? 'Unknown supplier'}</span>
+                                <span title={p.batch_hash} style={{ fontFamily: 'monospace', fontSize: 11.5 }}>
+                                    {p.batch_hash.slice(0, 12)}…</span>
+                                <strong>{p.amount == null ? '-' : money(p.amount)}</strong>
+                                <span><Badge tone={st.tone}>{st.label}</Badge></span>
+                            </div>
+                        );
+                    })}
+                </div>
+            )}
+        </section>
+    );
+}
+
+// 7) Purchase orders and goods receipts (feeds the three-way match)
+const num = (v: string) => Number(v.replace(/,/g, ''));
+
+const LABEL: React.CSSProperties = {
+    fontSize: 11, fontWeight: 600, letterSpacing: '0.06em', textTransform: 'uppercase', color: 'var(--muted)',
+};
+const SECTION_HEAD: React.CSSProperties = {
+    cursor: 'pointer', listStyle: 'none', display: 'flex', alignItems: 'center', gap: 12,
+    padding: '20px 30px', fontSize: 14.5, fontWeight: 600,
+};
+const SIGN: React.CSSProperties = {
+    width: 24, height: 24, display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+    border: '1px solid var(--line)', borderRadius: 4, fontSize: 16, lineHeight: 1, color: 'var(--muted)',
+};
+const FORM_GRID: React.CSSProperties = {
+    display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '18px 20px',
+};
+
+function FormField({ label, children }: { label: string; children: React.ReactNode }) {
+    return (
+        <label style={{ display: 'flex', flexDirection: 'column', gap: 7, minWidth: 0 }}>
+            <span style={LABEL}>{label}</span>
+            {children}
+        </label>
+    );
+}
+
+// Upload box used by both forms: choose a document, the fields below get filled in for checking.
+type FileNote = { tone: 'ok' | 'warn'; text: string };
+const NOTE_STYLE: Record<FileNote['tone'], React.CSSProperties> = {
+    ok: { border: '1px solid #b7d9c2', background: '#eef8f1', color: '#1d6b3a' },
+    warn: { border: '1px solid #e6d3a3', background: '#fdf7e6', color: '#7a5a00' },
+};
+
+function ReadFromFile({ inputRef, onFile, disabled, reading, note }: {
+    inputRef: React.RefObject<HTMLInputElement | null>; onFile: (f: File) => void;
+    disabled: boolean; reading: boolean; note: FileNote | null;
+}) {
+    return (
+        <div>
+            <div style={{
+                display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 16, flexWrap: 'wrap',
+                border: '1px dashed var(--line)', borderRadius: 6, padding: '14px 18px',
+            }}>
+                <div style={{ minWidth: 240, flex: 1 }}>
+                    <strong style={{ fontSize: 13 }}>Fill this in from a document</strong>
+                    <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 3, lineHeight: 1.5 }}>
+                        Upload a PDF, Word file or a photo/scan (max 10 MB). The details are filled in for you to check.
+                        Nothing is saved until you press Save.
+                    </div>
+                </div>
+                <input ref={inputRef} type="file" accept=".pdf,.png,.jpg,.jpeg,.docx,.txt,.eml" style={{ display: 'none' }}
+                    onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ''; if (f) onFile(f); }} />
+                <Btn onClick={() => inputRef.current?.click()} disabled={disabled}>{reading ? 'Reading the document...' : 'Choose file'}</Btn>
+            </div>
+            {note && (
+                <div role="status" style={{ ...NOTE_STYLE[note.tone], marginTop: 10, padding: '9px 14px', borderRadius: 4, fontSize: 12.5, lineHeight: 1.5 }}>
+                    {note.text}
+                </div>
+            )}
+            <div style={{ display: 'flex', alignItems: 'center', gap: 14, margin: '24px 0 20px', ...LABEL }}>
+                <span style={{ flex: 1, height: 1, background: 'var(--line)' }} />
+                Or type the details
+                <span style={{ flex: 1, height: 1, background: 'var(--line)' }} />
+            </div>
+        </div>
+    );
+}
+
+// Explicit look for the PO / GRN form boxes, so they stay visible and clickable whatever the page CSS does.
+const FIELD_INPUT: React.CSSProperties = {
+    border: '1px solid #b8c6d6', borderRadius: 4, padding: '0 12px', background: '#ffffff', color: '#16324f',
+    fontSize: 13, height: 40, width: '100%', minWidth: 0, boxSizing: 'border-box', outline: 'none',
+};
+
+export function LivePurchaseOrders() {
+    const [pos, setPos] = useState<any[]>([]);
+    const [grns, setGrns] = useState<any[]>([]);
+    const [loading, setLoading] = useState(true);
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState<string | null>(null);
+    const [ok, setOk] = useState<string | null>(null);
+    const [po, setPo] = useState({ vendor_name: '', po_number: '', po_date: '', total_amount: '' });
+    const [gr, setGr] = useState({ po_number: '', grn_number: '', received_date: '', received_amount: '' });
+    const [poOpen, setPoOpen] = useState(false);
+    const [grOpen, setGrOpen] = useState(false);
+    const [reading, setReading] = useState(false);
+    const [poNote, setPoNote] = useState<FileNote | null>(null);
+    const [grNote, setGrNote] = useState<FileNote | null>(null);
+    const poFile = useRef<HTMLInputElement>(null);
+    const grFile = useRef<HTMLInputElement>(null);
+
+    const PO_LABELS: Record<string, string> = { vendor_name: 'supplier', po_number: 'PO number', po_date: 'PO date', total_amount: 'total amount' };
+    const GR_LABELS: Record<string, string> = { po_number: 'purchase order', grn_number: 'GRN number', received_date: 'received date', received_amount: 'received amount' };
+
+    // Read a PO / GRN from a file and fill the form. Nothing is saved until the officer presses Save.
+    async function readFile(kind: 'po' | 'grn', file: File) {
+        const setNote = kind === 'po' ? setPoNote : setGrNote;
+        setNote(null); setError(null); setOk(null);
+        const ext = file.name.toLowerCase().match(/\.[^.]+$/)?.[0] ?? '';
+        if (!['.pdf', '.png', '.jpg', '.jpeg', '.docx', '.txt', '.eml'].includes(ext)) {
+            setError('Only PDF, Word (.docx), PNG, JPG, TXT or EML files are allowed.'); return;
+        }
+        if (file.size > 10 * 1024 * 1024) { setError('File is too large. Maximum size is 10 MB.'); return; }
+        setReading(true);
+        try {
+            const fd = new FormData();
+            fd.append('file', file);
+            const r = await api(kind === 'po' ? '/purchase-orders/extract' : '/goods-receipts/extract', { method: 'POST', form: fd });
+            const f = r.fields ?? {};
+            const names = kind === 'po' ? PO_LABELS : GR_LABELS;
+            const total = Object.keys(names).length;
+            const missing: string[] = r.missing ?? [];
+
+            if (!r.text_found || missing.length >= total) {
+                // nothing usable: leave whatever the officer already typed untouched
+                setNote({ tone: 'warn', text: 'We could not read any details from this file. Handwriting and blurry scans often cannot be read, so please type the details below.' });
+            } else {
+                const s = (v: unknown) => (v == null ? '' : String(v));
+                let poMissing = '';
+                if (kind === 'po') {
+                    setPo((p) => ({ vendor_name: s(f.vendor_name) || p.vendor_name, po_number: s(f.po_number) || p.po_number,
+                                    po_date: s(f.po_date) || p.po_date, total_amount: s(f.total_amount) || p.total_amount }));
+                } else {
+                    const known = pos.some((p) => p.po_number === f.po_number);
+                    setGr((g) => ({ po_number: known ? f.po_number : g.po_number, grn_number: s(f.grn_number) || g.grn_number,
+                                    received_date: s(f.received_date) || g.received_date, received_amount: s(f.received_amount) || g.received_amount }));
+                    if (f.po_number && !known) poMissing = ` PO ${f.po_number} is not in the system yet, so add it first or pick another PO.`;
+                }
+                const scan = r.ocr_used ? ' This was a scan, so double-check the numbers.' : '';
+                setNote(missing.length || poMissing
+                    ? { tone: 'warn', text: `Filled in what we could read.${missing.length ? ` Please add: ${missing.map((k) => names[k] ?? k).join(', ')}.` : ''}${poMissing}${scan} Check everything before saving.` }
+                    : { tone: 'ok', text: `Details read from ${file.name}. Please check them before saving.${scan}` });
+            }
+            (kind === 'po' ? setPoOpen : setGrOpen)(true);
+        } catch (e) { setError(msg(e)); }
+        setReading(false);
+    }
+
+    async function load() {
+        try {
+            const [p, g] = await Promise.all([api('/purchase-orders'), api('/goods-receipts')]);
+            setPos(p); setGrns(g);
+        } catch (e) { setError(msg(e)); }
+        setLoading(false);
+    }
+    useEffect(() => { load(); }, []);
+
+    // the three-way match compares the invoice with the LATEST receipt of a PO, so show the same
+    const latest = (poId: number) => grns.find((g) => g.po_id === poId);   // list is newest first
+    const stateOf = (p: any) => {
+        const g = latest(p.id);
+        if (!g) return { label: 'Awaiting receipt', tone: 'info' as Tone };
+        return Math.abs(g.received_amount - p.total_amount) <= 1
+            ? { label: 'Received', tone: 'success' as Tone }
+            : { label: 'Amount differs', tone: 'warning' as Tone };
+    };
+
+    async function save(fn: () => Promise<void>, done: string) {
+        setBusy(true); setError(null); setOk(null);
+        try { await fn(); await load(); setOk(done); }
+        catch (e) { setError(msg(e)); }
+        setBusy(false);
+    }
+    const addPo = () => {
+        const amount = num(po.total_amount);
+        if (!(amount > 0)) { setError('Enter a PO amount greater than zero.'); return; }
+        save(async () => {
+            await api('/purchase-orders', { method: 'POST', json: {
+                vendor_name: po.vendor_name, po_number: po.po_number,
+                po_date: po.po_date || null, total_amount: amount } });
+            setPo({ vendor_name: '', po_number: '', po_date: '', total_amount: '' });
+            setPoNote(null);
+        }, 'Purchase order saved.');
+    };
+    const addGrn = () => {
+        const amount = num(gr.received_amount);
+        if (!(amount > 0)) { setError('Enter a received amount greater than zero.'); return; }
+        save(async () => {
+            await api('/goods-receipts', { method: 'POST', json: {
+                po_number: gr.po_number, grn_number: gr.grn_number,
+                received_date: gr.received_date || null, received_amount: amount } });
+            setGr({ po_number: '', grn_number: '', received_date: '', received_amount: '' });
+            setGrNote(null);
+        }, 'Goods receipt saved.');
+    };
+
+    return (
+        <div className="page page-enter">
+            <section className="opening compact-opening">
+                <div>
+                    <p>Purchase orders and goods-received notes (GRNs). Invoices are matched against these, so
+                        enter them before processing an invoice that quotes a PO number.</p>
+                </div>
+            </section>
+
+            <ErrorBox text={error} />
+            {ok && <p style={{ fontSize: 12.5, color: 'var(--green)', margin: '0 0 12px' }}>{ok}</p>}
+
+            <div className="panel" style={{ marginBottom: 16, padding: 0 }}>
+                <details open={poOpen} onToggle={(e) => setPoOpen((e.target as HTMLDetailsElement).open)}>
+                    <summary style={SECTION_HEAD}><span style={SIGN}>{poOpen ? '−' : '+'}</span>Add a purchase order</summary>
+                    <div style={{ padding: '0 30px 28px' }}>
+                        <ReadFromFile inputRef={poFile} disabled={busy || reading} reading={reading} note={poNote}
+                            onFile={(f) => readFile('po', f)} />
+                        <div style={FORM_GRID}>
+                            <FormField label="Supplier"><input style={FIELD_INPUT} placeholder="e.g. Bright Stationers" value={po.vendor_name} onChange={(e) => setPo({ ...po, vendor_name: e.target.value })} /></FormField>
+                            <FormField label="PO number"><input style={FIELD_INPUT} placeholder="e.g. PO-1001" value={po.po_number} onChange={(e) => setPo({ ...po, po_number: e.target.value })} /></FormField>
+                            <FormField label="PO date"><input style={FIELD_INPUT} type="date" value={po.po_date} onChange={(e) => setPo({ ...po, po_date: e.target.value })} /></FormField>
+                            <FormField label="Total amount"><input style={FIELD_INPUT} inputMode="decimal" placeholder="e.g. 11800" value={po.total_amount} onChange={(e) => setPo({ ...po, total_amount: e.target.value })} /></FormField>
+                        </div>
+                        <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 24 }}>
+                            <Btn kind="primary" onClick={addPo} disabled={busy || !po.vendor_name.trim() || !po.po_number.trim() || !po.total_amount}>Save PO</Btn>
+                        </div>
+                    </div>
+                </details>
+                <details style={{ borderTop: '1px solid var(--line)' }} open={grOpen} onToggle={(e) => setGrOpen((e.target as HTMLDetailsElement).open)}>
+                    <summary style={SECTION_HEAD}><span style={SIGN}>{grOpen ? '−' : '+'}</span>Record goods received (GRN)</summary>
+                    <div style={{ padding: '0 30px 28px' }}>
+                        <ReadFromFile inputRef={grFile} disabled={busy || reading} reading={reading} note={grNote}
+                            onFile={(f) => readFile('grn', f)} />
+                        <div style={FORM_GRID}>
+                            <FormField label="Purchase order">
+                                <select style={FIELD_INPUT} value={gr.po_number} onChange={(e) => setGr({ ...gr, po_number: e.target.value })}>
+                                    <option value="">{pos.length ? 'Select a PO' : 'No purchase orders yet'}</option>
+                                    {pos.map((p) => <option key={p.id} value={p.po_number}>{p.po_number} · {p.vendor_name}</option>)}
+                                </select>
+                            </FormField>
+                            <FormField label="GRN number"><input style={FIELD_INPUT} placeholder="e.g. GRN-2001" value={gr.grn_number} onChange={(e) => setGr({ ...gr, grn_number: e.target.value })} /></FormField>
+                            <FormField label="Received date"><input style={FIELD_INPUT} type="date" value={gr.received_date} onChange={(e) => setGr({ ...gr, received_date: e.target.value })} /></FormField>
+                            <FormField label="Received amount"><input style={FIELD_INPUT} inputMode="decimal" placeholder="e.g. 11800" value={gr.received_amount} onChange={(e) => setGr({ ...gr, received_amount: e.target.value })} /></FormField>
+                        </div>
+                        <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 24 }}>
+                            <Btn kind="primary" onClick={addGrn} disabled={busy || !gr.po_number || !gr.grn_number.trim() || !gr.received_amount}>Save GRN</Btn>
+                        </div>
+                    </div>
+                </details>
+            </div>
+
+            <section className="panel transactions">
+                <div className="panel-heading">
+                    <div><span className="eyebrow">Three-way match</span><h3>Purchase orders</h3></div>
+                </div>
+                {loading ? <p style={{ margin: 0, padding: '16px 30px' }}>Loading...</p> : pos.length === 0 ? (
+                    <p style={{ margin: 0, padding: '16px 30px', fontSize: 12.5 }}>No purchase orders yet. Add one above.</p>
+                ) : (
+                    <div className="table">
+                        <div className="table-row table-head">
+                            <span>PO number</span>
+                            <span>Supplier</span>
+                            <span>PO amount</span>
+                            <span>Latest receipt</span>
+                            <span>Status</span>
+                        </div>
+                        {pos.map((p) => {
+                            const g = latest(p.id);
+                            const st = stateOf(p);
+                            return (
+                                <div key={p.id} className="table-row">
+                                    <strong>{p.po_number}</strong>
+                                    <span>{p.vendor_name}</span>
+                                    <strong>{money(p.total_amount)}</strong>
+                                    <span>{g ? `${g.grn_number} · ${money(g.received_amount)}` : '-'}</span>
+                                    <span><Badge tone={st.tone}>{st.label}</Badge></span>
+                                </div>
+                            );
+                        })}
+                    </div>
+                )}
+            </section>
+        </div>
     );
 }

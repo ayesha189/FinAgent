@@ -48,8 +48,6 @@ export default function LoginPage() {
       setStatusMessage({ type: 'error', text: 'Please enter your password.' });
       return;
     }
-    setIsLoading(true);
-
     if (!isValidEmail(cleanEmail)) {
       setStatusMessage({
         type: 'error',
@@ -76,13 +74,13 @@ export default function LoginPage() {
         localStorage.setItem('finagent_is_primary', data.is_primary ? 'true' : 'false');
 
         if (data.role === 'administrator') {
-          navigate('/admin/requests');
+          navigate('/admin/users', { replace: true });
           return;
         } else if (data.role === 'finance_officer') {
-          navigate('/officer/dashboard');
+          navigate('/officer/dashboard', { replace: true });
           return;
         } else if (data.role === 'auditor') {
-          navigate('/auditor/dashboard');
+          navigate('/auditor/dashboard', { replace: true });
           return;
         } else {
           setStatusMessage({
@@ -138,9 +136,13 @@ export default function LoginPage() {
     }
 
     if (!response.ok) {
+      const data = await response.json().catch(() => ({}));
+      const reason = Array.isArray(data.detail)
+        ? data.detail.map((x: { loc: string[]; msg: string }) => `${x.loc.slice(-1)[0]}: ${x.msg}`).join('; ')
+        : data.detail;
       setComplaintStatus({
         type: 'error',
-        text: 'The complaint could not be submitted. Please check your details and try again.',
+        text: `Complaint not submitted (${response.status}): ${reason ?? 'unknown error'}`,
       });
       setIsSubmittingComplaint(false);
       return;
@@ -203,7 +205,7 @@ export default function LoginPage() {
             </div>
 
             <p className="contact-modal-note">
-              Choose the stakeholder for your message. Submitted complaints appear in Admin User Management; email notifications are not configured.
+              Your message will be sent to the administrator.
             </p>
 
             {complaintStatus && (
@@ -232,17 +234,6 @@ export default function LoginPage() {
                   type="email"
                   value={complaint.email}
                 />
-              </label>
-              <label>
-                <span>Send to</span>
-                <select
-                  onChange={(e) => setComplaint({ ...complaint, recipient: e.target.value as ComplaintRecipient })}
-                  value={complaint.recipient}
-                >
-                  <option value="admin">Admin (admin@finagent.pk)</option>
-                  <option value="ayesha">Ayesha Rauf (ayesharauf.189@gmail.com)</option>
-                  <option value="both">Both stakeholders</option>
-                </select>
               </label>
               <label>
                 <span>Complaint</span>

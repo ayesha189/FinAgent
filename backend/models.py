@@ -1,6 +1,6 @@
 from datetime import datetime, date
 from typing import Optional
-from sqlalchemy import String, Float, Boolean, ForeignKey, Text, Date, DateTime
+from sqlalchemy import String, Float, Boolean, ForeignKey, Text, Date, DateTime, Integer
 from sqlalchemy.orm import Mapped, mapped_column
 from database import Base
 
@@ -64,6 +64,7 @@ class Invoice(Base):
     category: Mapped[str] = mapped_column(String(20), default="goods")  # goods | services
     confidence_score: Mapped[float] = mapped_column(Float, default=0)
     document_path: Mapped[Optional[str]] = mapped_column(String(300))
+    document_text: Mapped[Optional[str]] = mapped_column(Text)   # text read from the document, used to learn vendor templates
     # manual_queue | extracted | approved | blocked | pending_review | rejected | stuck
     processing_status: Mapped[str] = mapped_column(String(20), default="extracted")
     created_by: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id"))
@@ -220,6 +221,9 @@ class VendorTemplate(Base):
     vendor_name: Mapped[str] = mapped_column(String(200), unique=True)
     patterns: Mapped[str] = mapped_column(Text)  # JSON: {"total_amount": "Payable:\\s*([\\d,.]+)", ...}
     active: Mapped[bool] = mapped_column(Boolean, default=True)
+    source: Mapped[str] = mapped_column(String(10), default="admin", server_default="admin")        # admin | system
+    status: Mapped[str] = mapped_column(String(12), default="ready", server_default="ready")        # ready | suggested | dismissed
+    learned_from: Mapped[Optional[int]] = mapped_column(Integer)   # number of invoices a system suggestion was learned from
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=now)
 
@@ -251,4 +255,15 @@ class PasswordResetToken(Base):
     token_hash: Mapped[str] = mapped_column(String(64), unique=True)  # SHA-256 of the token, never the token itself
     expires_at: Mapped[datetime] = mapped_column(DateTime)
     used: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+    
+class Complaint(Base):
+    __tablename__ = "complaints"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(100))
+    email: Mapped[str] = mapped_column(String(150))
+    recipient: Mapped[str] = mapped_column(String(10))  # admin | ayesha | both
+    message: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(10), default="open", server_default="open")  # open | resolved
+    resolved_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)

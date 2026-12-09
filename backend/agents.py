@@ -12,11 +12,16 @@ load_dotenv()
 # ---------------------------------------------------------------- Local LLM (Ollama)
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:1.5b")
+OLLAMA_KEEP_ALIVE = os.getenv("OLLAMA_KEEP_ALIVE", "30m")   # keeps the model in memory between invoices
+# Set EXPLAIN_WITH_LLM=0 to write the tax / risk explanations from fixed templates (no model call, much faster).
+EXPLAIN_WITH_LLM = os.getenv("EXPLAIN_WITH_LLM", "1") != "0"
+os.environ.setdefault("OMP_THREAD_LIMIT", "1")   # one thread per tesseract run; the passes run side by side instead
 
 
 def llm(prompt: str, as_json: bool = False, timeout: int = 90):
     """Call the local Ollama model. Returns None if Ollama is not reachable (caller falls back)."""
-    body = {"model": OLLAMA_MODEL, "stream": False, "options": {"temperature": 0},
+    body = {"model": OLLAMA_MODEL, "stream": False, "keep_alive": OLLAMA_KEEP_ALIVE,
+            "options": {"temperature": 0, "num_predict": 400 if as_json else 120},   # a field list / 2 sentences
             "messages": [{"role": "user", "content": prompt}]}
     if as_json:
         body["format"] = "json"
@@ -32,6 +37,8 @@ def llm(prompt: str, as_json: bool = False, timeout: int = 90):
 
 def explain(facts: str, fallback: str):
     """LLM only EXPLAINS a decision that rules already made. Returns (text, who_wrote_it)."""
+    if not EXPLAIN_WITH_LLM:
+        return fallback, "template"
     t = llm("You are a finance assistant. Write exactly 1 or 2 short sentences for a finance "
             "officer, using ONLY the facts below. Do not add general advice, do not invent "
             "facts or numbers, and do not say 'potential' or 'could'.\n\nFACTS:\n" + facts,
@@ -54,9 +61,44 @@ def ollama_status():
 OCR_MIN_CHARS = 30   # a PDF with less text than this is treated as a scan
 
 
+def _tess(image, psm):
+    import pytesseract
+    try:
+        return pytesseract.image_to_string(image, config=f"--psm {psm}")
+    except Exception:
+        return ""
+
+
+def _merge_ocr(chunks):
+    """Join OCR passes without repeated lines (first pass = primary text)."""
+    seen, lines = set(), []
+    for chunk in chunks:
+        for line in chunk.splitlines():
+            key = re.sub(r"[^a-z0-9]", "", line.lower())
+            if not key or key in seen:                     # skip blank and repeated lines
+                continue
+            seen.add(key)
+            lines.append(line.rstrip())
+    return "\n".join(lines)
+
+
+def _ocr_enough(text: str) -> bool:
+    """True when the first OCR pass already gives every required field AND each one is found in the text.
+    A utility bill keeps its dates in a header table that the extra passes recover, so it never stops early."""
+    try:
+        f = regex_fields(text)
+        if f.get("category") == "utility" or any(f.get(k) is None for k in REQUIRED_KEYS):
+            return False
+        checks, _ = verify_fields(f, text)
+        return all(checks.get(k) for k in REQUIRED_KEYS)
+    except Exception:
+        return False
+
+
 def _ocr_image(img, single_pass=False):
-    """Several OCR passes (different layout modes + header/footer crops), merged without duplicate lines.
-    Tesseract often loses a table in one mode and reads it fine in another."""
+    """OCR with a fast path. Pass 1 (whole page) runs alone; if it already yields every required field the
+    other passes are skipped. Otherwise the 4 extra passes (header crop, footer crop, 2 layout modes) run
+    side by side. Tesseract often loses a table in one mode and reads it fine in another."""
     import pytesseract
     from PIL import Image, ImageOps
     cmd = os.getenv("TESSERACT_CMD")
@@ -68,56 +110,16 @@ def _ocr_image(img, single_pass=False):
         img = img.resize((3000, int(img.height * s)), Image.LANCZOS)
     if single_pass:                                        # bank statements: keep row order and repeated rows
         return pytesseract.image_to_string(img, config="--psm 6")
+    first = _tess(img, 6)
+    if _ocr_enough(_merge_ocr([first])):
+        return _merge_ocr([first])
     w, h = img.size
     top = img.crop((0, 0, w, int(h * 0.45)))               # header: date table
     bottom = img.crop((0, int(h * 0.55), w, h))            # footer: payment stub
-    passes = [(img, 6), (top, 6), (bottom, 6), (img, 4), (img, 11)]   # first pass = primary text
-
-    seen, lines = set(), []
-    for image, psm in passes:
-        try:
-            chunk = pytesseract.image_to_string(image, config=f"--psm {psm}")
-        except Exception:
-            continue
-        for line in chunk.splitlines():
-            key = re.sub(r"[^a-z0-9]", "", line.lower())
-            if not key or key in seen:                     # skip blank and repeated lines
-                continue
-            seen.add(key)
-            lines.append(line.rstrip())
-    return "\n".join(lines)
-
-
-def _read_eml(data: bytes) -> str:
-    """Email file -> plain text. Decodes base64 / quoted-printable bodies and text attachments.
-    Also handles a file whose whole content is base64 text."""
-    import base64
-    from email import policy
-    from email.parser import BytesParser
-
-    def parse(b: bytes) -> str:
-        msg = BytesParser(policy=policy.default).parsebytes(b)
-        parts = []
-        body = msg.get_body(preferencelist=("plain", "html"))
-        if body is not None:
-            t = body.get_content()
-            if body.get_content_type() == "text/html":
-                t = re.sub(r"<[^>]+>", " ", t)             # drop HTML tags
-            parts.append(t)
-        for att in msg.iter_attachments():
-            if att.get_content_maintype() == "text":
-                parts.append(att.get_content())
-        return "\n".join(parts).strip()
-
-    stripped = b"".join(data.split())
-    if stripped and re.fullmatch(rb"[A-Za-z0-9+/=]+", stripped) and len(stripped) % 4 == 0:
-        try:                                               # whole file is base64
-            raw = base64.b64decode(stripped, validate=True)
-            return parse(raw) or raw.decode("utf-8", errors="ignore")
-        except Exception:
-            pass
-    return parse(data) or data.decode("utf-8", errors="ignore")
-
+    extra = [(top, 6), (bottom, 6), (img, 4), (img, 11)]
+    with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as ex:
+        chunks = list(ex.map(lambda a: _tess(*a), extra))   # tesseract is an external program: threads run in parallel
+    return _merge_ocr([first] + chunks)
 
 def read_text(filename: str, data: bytes, single_pass: bool = False, max_pages: int = 3):
     """Step 1 of two-step reading. Returns (text, ocr_used)."""
@@ -130,16 +132,59 @@ def read_text(filename: str, data: bytes, single_pass: bool = False, max_pages: 
                 return txt, False                      # real text layer, no OCR needed
             import pypdfium2 as pdfium                 # scanned PDF: render pages, then OCR
             pdf = pdfium.PdfDocument(data)
-            parts = [_ocr_image(pdf[i].render(scale=2).to_pil(), single_pass) for i in range(min(len(pdf), max_pages))]
+            pages = [pdf[i].render(scale=2).to_pil() for i in range(min(len(pdf), max_pages))]
+            with ThreadPoolExecutor(max_workers=min(3, len(pages) or 1)) as ex:
+                parts = list(ex.map(lambda im: _ocr_image(im, single_pass), pages))
             return "\n".join(parts), True
         if name.endswith((".png", ".jpg", ".jpeg")):
             from PIL import Image
             return _ocr_image(Image.open(io.BytesIO(data)), single_pass), True
-        if name.endswith(".eml"):                      # email file: decode base64 / quoted-printable bodies
-            return _read_eml(data), False
+        if name.endswith(".eml"):
+            return _read_eml(data, single_pass, max_pages)
         return data.decode("utf-8", errors="ignore"), False
     except Exception:
         return "", False  # unreadable -> goes to the manual entry queue
+
+
+_EML_ATTACH_EXT = (".pdf", ".png", ".jpg", ".jpeg", ".txt")
+
+
+def _read_eml(data: bytes, single_pass: bool = False, max_pages: int = 3):
+    """Email: body text plus the text/OCR of PDF / image / txt attachments. Headers (From, Date) are left out
+    on purpose, because 'From:' and 'Date:' lines would be mistaken for the vendor and the invoice date.
+    A file whose whole content is base64 text is decoded first."""
+    import base64
+    from email import policy
+    from email.parser import BytesParser
+
+    stripped = b"".join(data.split())
+    if stripped and re.fullmatch(rb"[A-Za-z0-9+/=]+", stripped) and len(stripped) % 4 == 0:
+        try:                                               # whole file is base64
+            data = base64.b64decode(stripped, validate=True)
+        except Exception:
+            pass
+
+    msg = BytesParser(policy=policy.default).parsebytes(data)
+    parts, ocr_used = [], False
+    body = msg.get_body(preferencelist=("plain", "html"))
+    if body is not None:
+        t = body.get_content()
+        if body.get_content_type() == "text/html":
+            t = re.sub(r"(?is)<(script|style).*?</\1>", " ", t)
+            t = re.sub(r"(?i)<br\s*/?>|</(p|div|tr|li|h\d)>", "\n", t)
+            t = re.sub(r"<[^>]+>", " ", t)
+        parts.append(t)
+    for att in msg.iter_attachments():
+        fn = (att.get_filename() or "").lower()
+        if not fn.endswith(_EML_ATTACH_EXT):
+            continue
+        payload = att.get_payload(decode=True)
+        if payload:
+            t, o = read_text(fn, payload, single_pass, max_pages)
+            parts.append(t)
+            ocr_used = ocr_used or o
+    text = "\n".join(p for p in parts if p and p.strip())
+    return text or data.decode("utf-8", errors="ignore"), ocr_used
 
 
 # ---------------------------------------------------------------- Dates
@@ -304,13 +349,15 @@ FIELD_KEYS = ["invoice_number", "vendor_name", "invoice_date", "due_date",
               "total_amount", "tax_amount", "po_number"]
 # If any of these is missing after regex/template, the local LLM is asked.
 REQUIRED_KEYS = ["invoice_number", "vendor_name", "invoice_date", "total_amount"]
-_CONF_KEYS = [k for k in FIELD_KEYS if k != "due_date"]   # due_date is optional
+# due_date and po_number are optional: many invoices carry no PO (the PO is its own record now), so a missing
+# one must not lower the score. po_number is still READ, because the three-way match uses it to find the PO.
+_CONF_KEYS = [k for k in FIELD_KEYS if k not in ("due_date", "po_number")]
 
 
 def _confidence(f: dict) -> float:
     """Share of the APPLICABLE fields that were found. A utility bill has no purchase order and
     carries several taxes that are not read, so those two are not counted as missing."""
-    keys = [k for k in _CONF_KEYS if not (f.get("category") == "utility" and k in ("po_number", "tax_amount"))]
+    keys = [k for k in _CONF_KEYS if not (f.get("category") == "utility" and k == "tax_amount")]
     return round(sum(1 for k in keys if f.get(k) is not None) / len(keys), 2)
 
 # An amount: grouped thousands (space , .) with optional 1-2 digit decimals, or a plain number.

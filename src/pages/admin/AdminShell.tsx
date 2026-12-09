@@ -4,6 +4,7 @@ import { useLocation, useNavigate, Outlet } from 'react-router-dom';
 import { AdminIcon, AdminIconName } from './AdminIcons';
 import { api } from '../../utils/api';
 import systemLogo from '../../assets/images/finagent_system_logo.jpg';
+import { clearSession } from '../../utils/api';
 
 interface NavItem {
   to: string;
@@ -21,9 +22,10 @@ const NAV_GROUPS: NavGroup[] = [
     label: 'Administration',
     items: [
       { to: '/admin/overview', label: 'Admin Overview', icon: 'overview' },
-      { to: '/admin/requests', label: 'Pending Registrations', icon: 'users' },
       { to: '/admin/users', label: 'User Management', icon: 'users' },
       { to: '/admin/vendors', label: 'Vendor & Blacklist', icon: 'shield' },
+      { to: '/admin/vendor-templates', label: 'Vendor Templates', icon: 'policy' },
+      { to: '/admin/requests', label: 'Pending Requests', icon: 'users' },
     ],
   },
   {
@@ -42,6 +44,7 @@ const ROUTE_TITLES: Record<string, string> = {
   '/admin/overview': 'Admin Overview',
   '/admin/users': 'User Management & Permissions',
   '/admin/vendors': 'Vendor & Blacklist Management',
+  '/admin/vendor-templates': 'Vendor Invoice Templates',
   '/admin/policies-ai': 'Thresholds & AI Policies',
   '/admin/tax-kb': 'Tax Knowledge Base (FBR & PRA)',
   '/admin/monitoring-audit': 'Monitoring, Stuck Tasks & Audit Trail',
@@ -275,7 +278,13 @@ export const AdminShell: React.FC<AdminShellProps> = ({
                     <AdminIcon name="policy" size={15} />
                     <span>System Settings & Thresholds</span>
                   </button>
-                  <button onClick={() => navigate('/login')} type="button">
+                  <button
+                    onClick={() => {
+                      clearSession();
+                      navigate('/login', { replace: true });
+                    }}
+                    type="button"
+                  >
                     <AdminIcon name="logout" size={15} />
                     <span>Sign Out</span>
                   </button>

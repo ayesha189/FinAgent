@@ -57,6 +57,94 @@ const STATUS_FROM_API: Record<string, SystemUser['status']> = {
   pending: 'Pending',
 };
 
+
+// Contact form sends "Subject: xyz\n\nmessage". Split it so each part can be styled on its own.
+const splitComplaint = (raw: string) => {
+  const m = /^\s*subject:\s*([^\n]*)\n*([\s\S]*)$/i.exec(raw ?? '');
+  return m ? { subject: m[1].trim(), body: m[2].trim() } : { subject: '', body: (raw ?? '').trim() };
+};
+
+const complaintInitials = (name: string) =>
+  (name || '?').split(' ').map((p) => p[0]).slice(0, 2).join('').toUpperCase();
+
+type ComplaintItem = ComplaintRecord & { status?: 'open' | 'resolved' };
+
+const ComplaintCard: React.FC<{
+  complaint: ComplaintItem;
+  onResolve: (c: ComplaintItem, status: 'open' | 'resolved') => void;
+  onDelete: (c: ComplaintItem) => void;
+  busy: boolean;
+}> = ({ complaint, onResolve, onDelete, busy }) => {
+  const { subject, body } = splitComplaint(complaint.message);
+  const resolved = complaint.status === 'resolved';
+  const synced = !String(complaint.complaint_id).startsWith('local-');   // unsynced ones are not on the server yet
+  return (
+    <article
+      style={{
+        display: 'flex',
+        gap: 12,
+        alignItems: 'flex-start',
+        padding: '12px 18px',
+        borderTop: '1px solid var(--line)',
+      }}
+    >
+      <span className="avatar" style={{ flexShrink: 0 }}>{complaintInitials(complaint.name)}</span>
+      <div style={{ flex: 1, minWidth: 0 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap', alignItems: 'baseline' }}>
+          <div style={{ minWidth: 0 }}>
+            <strong style={{ fontSize: 13 }}>{complaint.name}</strong>
+            <small style={{ color: 'var(--text-muted)', fontSize: 11, marginLeft: 8 }}>
+              {complaint.email}
+            </small>
+          </div>
+          <small style={{ color: 'var(--text-muted)', fontSize: 11, whiteSpace: 'nowrap' }}>
+            {new Date(complaint.created_at).toLocaleString()}
+          </small>
+        </div>
+        {subject && (
+          <div style={{ fontSize: 12.5, fontWeight: 600, margin: '5px 0 0' }}>{subject}</div>
+        )}
+        {body && (
+          <p
+            style={{
+              fontSize: 12.5,
+              lineHeight: 1.5,
+              color: 'var(--text-muted)',
+              margin: '3px 0 0',
+              whiteSpace: 'pre-wrap',
+              overflowWrap: 'anywhere',
+            }}
+          >
+            {body}
+          </p>
+        )}
+        <div style={{ marginTop: 7, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <AdminBadge tone="info">To: {complaintRecipientLabels[complaint.recipient]}</AdminBadge>
+          {resolved && <AdminBadge tone="success">Resolved</AdminBadge>}
+          <span style={{ flex: 1 }} />
+          {synced ? (
+            <>
+              <AdminButton
+                disabled={busy}
+                onClick={() => onResolve(complaint, resolved ? 'open' : 'resolved')}
+              >
+                {resolved ? 'Reopen' : 'Mark resolved'}
+              </AdminButton>
+              {resolved && (
+                <AdminButton disabled={busy} kind="danger" onClick={() => onDelete(complaint)}>
+                  Delete
+                </AdminButton>
+              )}
+            </>
+          ) : (
+            <small style={{ color: 'var(--text-muted)', fontSize: 11 }}>Not synced to server yet</small>
+          )}
+        </div>
+      </div>
+    </article>
+  );
+};
+
 export const UserManagementPage: React.FC = () => {
   const [users, setUsers] = useState<SystemUser[]>([]);
   const [search, setSearch] = useState('');
@@ -65,7 +153,10 @@ export const UserManagementPage: React.FC = () => {
   const [rejectEmail, setRejectEmail] = useState<string | null>(null);
   const [rejectReason, setRejectReason] = useState('');
   const [feedback, setFeedback] = useState('');
-  const [complaints, setComplaints] = useState<ComplaintRecord[]>(readLocalComplaints);
+  const [complaints, setComplaints] = useState<ComplaintItem[]>(readLocalComplaints);
+  const [complaintFilter, setComplaintFilter] = useState<'open' | 'resolved'>('open');
+  const [busyComplaint, setBusyComplaint] = useState<string | number | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<ComplaintItem | null>(null);
   const [complaintsNotice, setComplaintsNotice] = useState('');
   const [showAddModal, setShowAddModal] = useState(false);
   const [modalError, setModalError] = useState('');
@@ -130,7 +221,7 @@ export const UserManagementPage: React.FC = () => {
         const localOnly = readLocalComplaints().filter(
           (complaint) => typeof complaint.complaint_id === 'string' && complaint.complaint_id.startsWith('local-'),
         );
-
+        const unsynced: ComplaintRecord[] = [];
         for (const complaint of localOnly) {
           const syncResponse = await fetch(`${API_URL}/auth/complaints`, {
             method: 'POST',
@@ -142,7 +233,10 @@ export const UserManagementPage: React.FC = () => {
               message: complaint.message,
             }),
           });
-          if (!syncResponse.ok) throw new Error('Could not sync locally saved complaints');
+          if (!syncResponse.ok) {
+            unsynced.push(complaint);
+            continue;
+          }
 
           const savedComplaint: ComplaintRecord = await syncResponse.json();
           saveLocalComplaints(
@@ -160,9 +254,9 @@ export const UserManagementPage: React.FC = () => {
         }
 
         if (!active) return;
-        setComplaints(records);
-        saveLocalComplaints(records);
-        setComplaintsNotice('');
+        setComplaints([...unsynced, ...records]);
+        saveLocalComplaints([...unsynced, ...records]);
+        setComplaintsNotice(unsynced.length ? `${unsynced.length} saved message(s) could not be sent to the server.` : '');
       } catch {
         if (!active) return;
         const localRecords = readLocalComplaints();
@@ -180,6 +274,59 @@ export const UserManagementPage: React.FC = () => {
       active = false;
     };
   }, []);
+
+  const openComplaints = complaints.filter((c) => c.status !== 'resolved');
+  const resolvedComplaints = complaints.filter((c) => c.status === 'resolved');
+  const shownComplaints = complaintFilter === 'open' ? openComplaints : resolvedComplaints;
+
+  const complaintApi = async (id: string | number, method: 'PATCH' | 'DELETE', body?: object) => {
+    const token = localStorage.getItem('finagent_token') ?? sessionStorage.getItem('finagent_token') ?? '';
+    const res = await fetch(`${API_URL}/admin/complaints/${id}`, {
+      method,
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new Error(typeof data.detail === 'string' ? data.detail : 'Request failed');
+    }
+    return res.json();
+  };
+
+  const handleResolveComplaint = async (c: ComplaintItem, status: 'open' | 'resolved') => {
+    setBusyComplaint(c.complaint_id);
+    try {
+      const saved: ComplaintItem = await complaintApi(c.complaint_id, 'PATCH', { status });
+      const next = complaints.map((x) => (x.complaint_id === c.complaint_id ? { ...x, ...saved } : x));
+      setComplaints(next);
+      saveLocalComplaints(next);
+      setFeedback(status === 'resolved'
+        ? 'Complaint marked as resolved. It is now in the Resolved tab.'
+        : 'Complaint reopened.');
+    } catch (e) {
+      setFeedback(`Could not update complaint: ${(e as Error).message}`);
+    } finally {
+      setBusyComplaint(null);
+    }
+  };
+
+  const handleDeleteComplaint = async () => {
+    if (!deleteTarget) return;
+    const c = deleteTarget;
+    setBusyComplaint(c.complaint_id);
+    try {
+      await complaintApi(c.complaint_id, 'DELETE');
+      const next = complaints.filter((x) => x.complaint_id !== c.complaint_id);
+      setComplaints(next);
+      saveLocalComplaints(next);
+      setFeedback('Complaint deleted. The deletion is written to the audit log.');
+    } catch (e) {
+      setFeedback(`Could not delete complaint: ${(e as Error).message}`);
+    } finally {
+      setBusyComplaint(null);
+      setDeleteTarget(null);
+    }
+  };
 
   const filteredUsers = users.filter((u) => {
     const matchSearch = `${u.name} ${u.email} ${u.id}`.toLowerCase().includes(search.toLowerCase());
@@ -324,38 +471,44 @@ export const UserManagementPage: React.FC = () => {
 
       <AdminPanel style={{ marginBottom: 18 }}>
         <AdminPanelHead
-          action={<AdminBadge tone="info">{complaints.length} messages</AdminBadge>}
+          action={<AdminBadge tone={openComplaints.length > 0 ? 'warning' : 'info'}>{openComplaints.length} open</AdminBadge>}
           eyebrow="Contact Us inbox"
           title="User Complaints"
         />
         {complaintsNotice && <AdminFeedback tone="warning">{complaintsNotice}</AdminFeedback>}
-        {complaints.length === 0 ? (
+        <div style={{ display: 'flex', gap: 8, padding: '10px 18px', borderTop: '1px solid var(--line)' }}>
+          <AdminButton
+            kind={complaintFilter === 'open' ? 'primary' : 'secondary'}
+            onClick={() => setComplaintFilter('open')}
+          >
+            Open ({openComplaints.length})
+          </AdminButton>
+          <AdminButton
+            kind={complaintFilter === 'resolved' ? 'primary' : 'secondary'}
+            onClick={() => setComplaintFilter('resolved')}
+          >
+            Resolved ({resolvedComplaints.length})
+          </AdminButton>
+        </div>
+        {shownComplaints.length === 0 ? (
           <AdminEmptyState
-            text="Messages submitted through Contact Us will appear here."
-            title="No complaints received"
+            text={complaintFilter === 'open'
+              ? 'Messages submitted through Contact Us will appear here.'
+              : 'Complaints you mark as resolved will be kept here.'}
+            title={complaintFilter === 'open' ? 'No open complaints' : 'No resolved complaints'}
           />
         ) : (
-          complaints.map((complaint) => (
-            <article
-              key={complaint.complaint_id}
-              style={{ borderTop: '1px solid var(--line)', padding: '14px 18px' }}
-            >
-              <div style={{ display: 'flex', justifyContent: 'space-between', gap: 14, flexWrap: 'wrap' }}>
-                <div>
-                  <strong>{complaint.name}</strong>
-                  <p style={{ color: 'var(--text-muted)', fontSize: 11, margin: '3px 0 0' }}>
-                    {complaint.email} · To: {complaintRecipientLabels[complaint.recipient]}
-                  </p>
-                </div>
-                <small style={{ color: 'var(--text-muted)' }}>
-                  {new Date(complaint.created_at).toLocaleString()}
-                </small>
-              </div>
-              <p style={{ margin: '10px 0 0', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
-                {complaint.message}
-              </p>
-            </article>
-          ))
+          <div style={{ maxHeight: 340, overflowY: 'auto' }}>
+            {shownComplaints.map((complaint) => (
+              <ComplaintCard
+                key={complaint.complaint_id}
+                busy={busyComplaint === complaint.complaint_id}
+                complaint={complaint}
+                onDelete={setDeleteTarget}
+                onResolve={handleResolveComplaint}
+              />
+            ))}
+          </div>
         )}
       </AdminPanel>
 
@@ -511,6 +664,23 @@ export const UserManagementPage: React.FC = () => {
           </div>
         )}
       </AdminPanel>
+
+      {/* Delete complaint confirmation */}
+      {deleteTarget && (
+        <div className="modal-backdrop">
+          <div className="modal" style={{ width: 'min(420px, 100%)' }}>
+            <h2>Delete this complaint?</h2>
+            <p>
+              The complaint from <b>{deleteTarget.name}</b> will be removed permanently. This cannot be
+              undone, but the deletion is recorded in the audit log.
+            </p>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 20 }}>
+              <AdminButton onClick={() => setDeleteTarget(null)}>Cancel</AdminButton>
+              <AdminButton kind="danger" onClick={handleDeleteComplaint}>Delete</AdminButton>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Create User Modal */}
       {showAddModal && (

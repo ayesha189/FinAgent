@@ -4,7 +4,7 @@ import './Home.css';
 import './HomeNav.css';
 import globeHeroImg from '../assets/images/finagent_exact_detail_1791525303032.jpg';
 import systemLogo from '../assets/images/finagent_system_logo.jpg';
-
+import { api } from '../utils/api';
 const NAV_LINKS = [
   { id: 'home', label: 'Home' },
   { id: 'about', label: 'About' },
@@ -110,6 +110,35 @@ export default function Home() {
   const navigate = useNavigate();
   const [showTop, setShowTop] = useState(false);
   const [sent, setSent] = useState(false);
+    const [sending, setSending] = useState(false);
+  const [sendError, setSendError] = useState('');
+
+  const handleContact = async (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const form = e.currentTarget;
+    const data = new FormData(form);
+    const value = (key: string) => String(data.get(key) ?? '').trim();
+
+    setSending(true);
+    setSent(false);
+    setSendError('');
+    try {
+      await api('/auth/complaints', {
+        method: 'POST',
+        json: {
+          name: value('name'),
+          email: value('email'),
+          recipient: 'admin',
+          message: `Subject: ${value('subject')}\n\n${value('message')}`,
+        },
+      });
+      form.reset();
+      setSent(true);
+    } catch (err) {
+      setSendError((err as Error).message);
+    }
+    setSending(false);
+  };
   const [menuOpen, setMenuOpen] = useState(false);
   const [scrolled, setScrolled] = useState(false);
   const [activeId, setActiveId] = useState('home');
@@ -374,20 +403,12 @@ export default function Home() {
             </div>
 
             {/* Right: message form */}
-            <form
-              className="contact-form"
-              onSubmit={(e) => {
-                e.preventDefault();
-                // TODO: connect to your backend / email service
-                e.currentTarget.reset();
-                setSent(true);
-              }}
-            >
+            <form className="contact-form" onSubmit={handleContact}>
               <h3 className="contact-heading">Send Us a Message</h3>
               <div className="form-row">
                 <label>
                   Your Name
-                  <input type="text" name="name" placeholder="Your full name" required />
+                  <input type="text" name="name" placeholder="Your full name" maxLength={100} required />
                 </label>
                 <label>
                   Your Email
@@ -396,18 +417,23 @@ export default function Home() {
               </div>
               <label>
                 Subject
-                <input type="text" name="subject" placeholder="How can we help you?" required />
+                <input type="text" name="subject" placeholder="How can we help you?" maxLength={150} required />
               </label>
               <label>
                 Message
-                <textarea name="message" placeholder="Your message here..." rows={5} required />
+                <textarea name="message" placeholder="Your message here..." rows={5} maxLength={4800} required />
               </label>
-              <button type="submit" className="contact-submit">
-                Send Message <span className="arrow">→</span>
+              <button type="submit" className="contact-submit" disabled={sending}>
+                {sending ? 'Sending...' : 'Send Message'} <span className="arrow">→</span>
               </button>
               {sent && (
                 <p className="form-success" role="status">
                   Thank you for your message! We'll get back to you soon.
+                </p>
+              )}
+              {sendError && (
+                <p role="alert" style={{ color: '#b91c1c' }}>
+                  Message not sent: {sendError}
                 </p>
               )}
             </form>

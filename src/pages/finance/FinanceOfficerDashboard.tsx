@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { LiveInvoice, LiveReview, LiveReconcile, LiveReports, DueSoonPanel } from './LivePages';
+import { LiveInvoice, LiveReview, LiveReconcile, LiveReports, LivePurchaseOrders, DueSoonPanel, PaymentIntegrityPanel } from './LivePages';
 import { api, money } from '../../utils/api';
 import './FinanceOfficerDashboard.css';
 import systemLogo from '../../assets/images/finagent_system_logo.jpg';
@@ -26,6 +26,7 @@ const ICONS: Record<string, React.ReactNode> = {
       <path d="m20 20-4-4M8 11l2 2 4-5" />
     </>
   ),
+  box: <path d="M21 8l-9-5-9 5v8l9 5 9-5zM3 8l9 5 9-5M12 13v8" />,
   bank: <path d="m3 9 9-6 9 6M5 10h14M6 10v8M10 10v8M14 10v8M18 10v8M4 21h16" />,
   report: <path d="M4 20V10M10 20V4M16 20v-7M22 20H2" />,
   search: (
@@ -90,6 +91,7 @@ const statusInfo = (s: string) => STATUS_INFO[s] ?? { label: s, tone: 'neutral' 
 const NAV_ITEMS = [
   { id: 'dashboard', label: 'Overview', icon: 'grid' },
   { id: 'invoice', label: 'Process invoice', icon: 'invoice' },
+  { id: 'purchase', label: 'Purchase orders', icon: 'box' },
   { id: 'review', label: 'Review queue', icon: 'review' },
   { id: 'reconcile', label: 'Reconciliation', icon: 'bank' },
   { id: 'reports', label: 'Reports', icon: 'report' },
@@ -366,6 +368,8 @@ function OverviewPage({ goTo, counts }: { goTo: (tab: string) => void; counts: C
 
       <DueSoonPanel />
 
+      <PaymentIntegrityPanel />
+
       <section className="panel transactions">
         <div className="panel-heading">
           <div>
@@ -503,6 +507,7 @@ export default function FinanceOfficerDashboard() {
 
         {activeTab === 'dashboard' && <OverviewPage goTo={setActiveTab} counts={counts} />}
         {activeTab === 'invoice' && <LiveInvoice />}
+        {activeTab === 'purchase' && <LivePurchaseOrders />}
         {activeTab === 'review' && <LiveReview />}
         {activeTab === 'reconcile' && <LiveReconcile />}
         {activeTab === 'reports' && <LiveReports />}
