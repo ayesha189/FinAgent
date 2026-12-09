@@ -31,6 +31,7 @@ const NAV_GROUPS: NavGroup[] = [
       { to: '/admin/policies-ai', label: 'Thresholds & Policies', icon: 'policy' },
       { to: '/admin/tax-kb', label: 'Tax Knowledge Base', icon: 'tax' },
       { to: '/admin/monitoring-audit', label: 'Monitoring & Audit', icon: 'monitor' },
+      { to: '/admin/emails', label: 'Email Log', icon: 'mail' },
       { to: '/admin/deadlines', label: 'Statutory Deadlines', icon: 'calendar' },
     ],
   },
@@ -45,6 +46,7 @@ const ROUTE_TITLES: Record<string, string> = {
   '/admin/monitoring-audit': 'Monitoring, Stuck Tasks & Audit Trail',
   '/admin/deadlines': 'Statutory Filing Deadlines & Alerts',
   '/admin/requests': 'Pending Registration Approvals',
+  '/admin/emails': 'Email Log',
 };
 
 export interface AdminShellProps {
