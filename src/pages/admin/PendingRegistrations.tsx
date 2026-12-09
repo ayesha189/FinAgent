@@ -8,7 +8,6 @@ import {
   Loader2,
   RefreshCw,
   UserCheck,
-  ShieldCheck,
   AlertCircle,
   Inbox,
   LogOut,
@@ -17,11 +16,14 @@ import {
 const API_URL = (import.meta.env.VITE_API_URL as string | undefined) ?? "http://localhost:8000";
 const store = (k: string) => localStorage.getItem(k) ?? sessionStorage.getItem(k);
 
+type RegStatus = "pending" | "active" | "rejected";
+
 interface RegistrationUser {
   user_id: number;
   name: string;
   email: string;
   role: "finance_officer" | "auditor" | "administrator";
+  status: RegStatus;
   created_at: string;
 }
 
@@ -35,6 +37,18 @@ const ROLE_STYLE: Record<string, string> = {
   finance_officer: "bg-blue-50 text-blue-700 ring-blue-200",
   auditor: "bg-emerald-50 text-emerald-700 ring-emerald-200",
   administrator: "bg-amber-50 text-amber-800 ring-amber-300",
+};
+
+const STATUS_LABEL: Record<RegStatus, string> = {
+  pending: "Pending",
+  active: "Approved",
+  rejected: "Rejected",
+};
+
+const STATUS_STYLE: Record<RegStatus, string> = {
+  pending: "bg-amber-50 text-amber-800 ring-amber-300",
+  active: "bg-emerald-50 text-emerald-700 ring-emerald-200",
+  rejected: "bg-red-50 text-red-700 ring-red-200",
 };
 
 const initials = (n: string) =>
@@ -55,7 +69,7 @@ export default function PendingRegistrations() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState<number | null>(null);
-  const [filter, setFilter] = useState("all");
+  const [filter, setFilter] = useState<"all" | RegStatus>("pending");
   const [query, setQuery] = useState("");
   const [roleEdit, setRoleEdit] = useState<Record<number, string>>({});
   const [confirmReject, setConfirmReject] = useState<RegistrationUser | null>(null);
@@ -82,7 +96,7 @@ export default function PendingRegistrations() {
     [navigate]
   );
 
-    const load = useCallback(async () => {
+  const load = useCallback(async () => {
     setLoading(true);
     setError("");
     try {
@@ -124,8 +138,10 @@ export default function PendingRegistrations() {
     setBusy(u.user_id);
     try {
       const body: { decision: string; role?: string } = { decision };
+      let newRole = u.role;
       if (decision === "approve" && roleEdit[u.user_id] && roleEdit[u.user_id] !== u.role) {
         body.role = roleEdit[u.user_id];
+        newRole = roleEdit[u.user_id] as RegistrationUser["role"];
       }
 
       await api(`/admin/registrations/${u.user_id}`, {
@@ -133,14 +149,19 @@ export default function PendingRegistrations() {
         body: JSON.stringify(body),
       });
 
-      // Only remove the row once the server has confirmed the decision.
-      setRows((prev) => prev.filter((x) => x.user_id !== u.user_id));
+      // Keep the row, only update its status once the server confirmed the decision.
+      setRows((prev) =>
+        prev.map((x) =>
+          x.user_id === u.user_id
+            ? { ...x, role: newRole, status: decision === "approve" ? "active" : "rejected" }
+            : x
+        )
+      );
 
       setToast({
         ok: true,
-        text: `${u.name} ${
-          decision === "approve" ? "approved. They can sign in now." : "rejected."
-        }`,
+        text: `${u.name} ${decision === "approve" ? "approved. They can sign in now." : "rejected."
+          }`,
       });
     } catch (e: unknown) {
       const err = e as Error;
@@ -154,24 +175,36 @@ export default function PendingRegistrations() {
   const counts = useMemo(
     () => ({
       all: rows.length,
-      finance_officer: rows.filter((r) => r.role === "finance_officer").length,
-      auditor: rows.filter((r) => r.role === "auditor").length,
-      administrator: rows.filter((r) => r.role === "administrator").length,
+      pending: rows.filter((r) => r.status === "pending").length,
+      active: rows.filter((r) => r.status === "active").length,
+      rejected: rows.filter((r) => r.status === "rejected").length,
     }),
     [rows]
   );
 
   const visible = rows.filter(
     (r) =>
-      (filter === "all" || r.role === filter) &&
+      (filter === "all" || r.status === filter) &&
       `${r.name} ${r.email}`.toLowerCase().includes(query.toLowerCase())
   );
 
-  const tabs: [string, string][] = [
+  const tabs: ["all" | RegStatus, string][] = [
     ["all", "All"],
-    ["finance_officer", "Finance Officers"],
-    ["auditor", "Auditors"],
+    ["pending", "Pending"],
+    ["active", "Approved"],
+    ["rejected", "Rejected"],
   ];
+
+  const emptyTitle =
+    rows.length === 0
+      ? "No registrations yet"
+      : filter === "pending"
+        ? "No pending requests"
+        : filter === "active"
+          ? "No approved requests"
+          : filter === "rejected"
+            ? "No rejected requests"
+            : "No requests match your filters";
 
   return (
     <div className="min-h-screen bg-[#F4F8FC] p-6 md:p-10 font-sans">
@@ -217,9 +250,9 @@ export default function PendingRegistrations() {
 
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div>
-            <h1 className="text-2xl font-bold text-[#0B2A6F]">Pending registrations</h1>
+            <h1 className="text-2xl font-bold text-[#0B2A6F]">Registrations</h1>
             <p className="mt-1 text-sm text-slate-500">
-              Review each request before the user can sign in. Every decision is written to the audit log.
+              Pending, approved and rejected requests. Every decision is written to the audit log.
             </p>
           </div>
           <button
@@ -233,7 +266,7 @@ export default function PendingRegistrations() {
 
         <div className="mt-5 flex items-center gap-2 rounded-lg border border-blue-200 bg-blue-50 px-4 py-2.5 text-sm text-blue-900">
           <UserCheck className="h-4 w-4 shrink-0" />
-          Review each request before the user can sign in. Every decision is written to the audit log.
+          Review each pending request before the user can sign in. Approved and rejected requests stay here for your records.
         </div>
 
         {/* Filters */}
@@ -246,15 +279,14 @@ export default function PendingRegistrations() {
                 aria-selected={filter === key}
                 onClick={() => setFilter(key)}
                 className={`rounded-full px-4 py-1.5 text-sm font-medium outline-none focus-visible:ring-2 focus-visible:ring-[#1E4FD8]/40 transition cursor-pointer
-                  ${
-                    filter === key
-                      ? "bg-[#0B2A6F] text-white"
-                      : "bg-white text-slate-600 ring-1 ring-slate-200 hover:ring-[#1E4FD8]"
+                  ${filter === key
+                    ? "bg-[#0B2A6F] text-white"
+                    : "bg-white text-slate-600 ring-1 ring-slate-200 hover:ring-[#1E4FD8]"
                   }`}
               >
                 {label}{" "}
                 <span className={filter === key ? "text-blue-200" : "text-slate-400"}>
-                  {counts[key as keyof typeof counts]}
+                  {counts[key]}
                 </span>
               </button>
             ))}
@@ -291,9 +323,7 @@ export default function PendingRegistrations() {
           {!loading && !error && !visible.length && (
             <div className="grid place-items-center rounded-xl bg-white py-16 text-center ring-1 ring-slate-100">
               <Inbox className="h-10 w-10 text-slate-300" />
-              <p className="mt-3 font-semibold text-[#0B2A6F]">
-                {rows.length ? "No requests match your filters" : "No pending requests"}
-              </p>
+              <p className="mt-3 font-semibold text-[#0B2A6F]">{emptyTitle}</p>
               <p className="mt-1 text-sm text-slate-500">
                 {rows.length
                   ? "Clear the search or pick another tab."
@@ -304,13 +334,13 @@ export default function PendingRegistrations() {
 
           {visible.map((u) => {
             const isAdminReq = u.role === "administrator";
+            const isPending = u.status === "pending";
             const working = busy === u.user_id;
             return (
               <div
                 key={u.user_id}
-                className={`flex flex-wrap items-center gap-4 rounded-xl bg-white p-4 ring-1 ${
-                  isAdminReq ? "ring-amber-300" : "ring-slate-100"
-                }`}
+                className={`flex flex-wrap items-center gap-4 rounded-xl bg-white p-4 ring-1 ${isAdminReq ? "ring-amber-300" : "ring-slate-100"
+                  }`}
               >
                 <div className="grid h-11 w-11 shrink-0 place-items-center rounded-full bg-gradient-to-br from-[#1E4FD8] to-[#12B886] text-sm font-bold text-white">
                   {initials(u.name)}
@@ -322,10 +352,17 @@ export default function PendingRegistrations() {
                 </div>
 
                 <div className="flex flex-col items-start gap-1">
-                  <span className={`rounded-full px-3 py-1 text-xs font-semibold ring-1 ${ROLE_STYLE[u.role]}`}>
-                    {ROLE_LABEL[u.role]}
-                  </span>
-                  {!isAdminReq && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className={`rounded-full px-3 py-1 text-xs font-semibold ring-1 ${ROLE_STYLE[u.role]}`}>
+                      {ROLE_LABEL[u.role]}
+                    </span>
+                    <span
+                      className={`rounded-full px-3 py-1 text-xs font-semibold ring-1 ${STATUS_STYLE[u.status]}`}
+                    >
+                      {STATUS_LABEL[u.status]}
+                    </span>
+                  </div>
+                  {isPending && !isAdminReq && (
                     <select
                       aria-label={`Role for ${u.name}`}
                       value={roleEdit[u.user_id] ?? u.role}
@@ -338,22 +375,24 @@ export default function PendingRegistrations() {
                   )}
                 </div>
 
-                <div className="flex w-full sm:w-auto gap-2">
-                  <button
-                    onClick={() => setConfirmReject(u)}
-                    disabled={working}
-                    className="flex-1 sm:flex-none flex h-10 items-center justify-center gap-1.5 rounded-lg border border-red-200 px-4 text-sm font-semibold text-red-600 hover:bg-red-50 focus-visible:ring-2 focus-visible:ring-red-300 outline-none disabled:opacity-50 cursor-pointer"
-                  >
-                    <X className="h-4 w-4" /> Reject
-                  </button>
-                  <button
-                    onClick={() => decide(u, "approve")}
-                    disabled={working}
-                    className="flex-1 sm:flex-none flex h-10 items-center justify-center gap-1.5 rounded-lg bg-[#12B886] px-4 text-sm font-semibold text-white hover:bg-[#0fa377] focus-visible:ring-2 focus-visible:ring-[#12B886]/50 focus-visible:ring-offset-2 outline-none disabled:opacity-60 cursor-pointer"
-                  >
-                    {working ? <Loader2 className="h-4 w-4 animate-spin" /> : <Check className="h-4 w-4" />} Approve
-                  </button>
-                </div>
+                {isPending && (
+                  <div className="flex w-full sm:w-auto gap-2">
+                    <button
+                      onClick={() => setConfirmReject(u)}
+                      disabled={working}
+                      className="flex-1 sm:flex-none flex h-10 items-center justify-center gap-1.5 rounded-lg border border-red-200 px-4 text-sm font-semibold text-red-600 hover:bg-red-50 focus-visible:ring-2 focus-visible:ring-red-300 outline-none disabled:opacity-50 cursor-pointer"
+                    >
+                      <X className="h-4 w-4" /> Reject
+                    </button>
+                    <button
+                      onClick={() => decide(u, "approve")}
+                      disabled={working}
+                      className="flex-1 sm:flex-none flex h-10 items-center justify-center gap-1.5 rounded-lg bg-[#12B886] px-4 text-sm font-semibold text-white hover:bg-[#0fa377] focus-visible:ring-2 focus-visible:ring-[#12B886]/50 focus-visible:ring-offset-2 outline-none disabled:opacity-60 cursor-pointer"
+                    >
+                      {working ? <Loader2 className="h-4 w-4 animate-spin" /> : <Check className="h-4 w-4" />} Approve
+                    </button>
+                  </div>
+                )}
               </div>
             );
           })}
@@ -397,9 +436,8 @@ export default function PendingRegistrations() {
       {toast && (
         <div
           role="status"
-          className={`fixed bottom-6 right-6 z-50 flex max-w-sm items-center gap-2 rounded-lg px-4 py-3 text-sm font-medium text-white shadow-lg ${
-            toast.ok ? "bg-[#0B2A6F]" : "bg-[#E5484D]"
-          }`}
+          className={`fixed bottom-6 right-6 z-50 flex max-w-sm items-center gap-2 rounded-lg px-4 py-3 text-sm font-medium text-white shadow-lg ${toast.ok ? "bg-[#0B2A6F]" : "bg-[#E5484D]"
+            }`}
         >
           {toast.ok ? <Check className="h-4 w-4 text-[#4CC36B]" /> : <AlertCircle className="h-4 w-4" />} {toast.text}
         </div>
