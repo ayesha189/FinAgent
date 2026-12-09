@@ -16,6 +16,7 @@ import RegistrationPage from "./pages/RegistrationPage";
 import LoginPage from "./pages/LoginPage";
 import { ForgotPasswordPage, ResetPasswordPage } from "./pages/PasswordResetPages";
 import PendingRegistrations from "./pages/admin/PendingRegistrations";
+import EmailLogPage from "./pages/admin/EmailLogPage";
 import FinanceOfficerDashboard from "./pages/finance/FinanceOfficerDashboard";
 import Home from "./pages/Home";
 
@@ -35,6 +36,7 @@ export const router = createBrowserRouter([
       { path: "deadlines", Component: DeadlinesCalendar },
       { path: "integrations-security", Component: IntegrationsSecurity },
       { path: "requests", Component: PendingRegistrations },
+      { path: "emails", Component: EmailLogPage },
       { path: "registrations", element: <Navigate replace to="/admin/requests" /> },
       { path: "dashboard", element: <Navigate replace to="/admin/overview" /> },
     ],

@@ -201,6 +201,19 @@ class OpeningBalance(Base):
     amount: Mapped[float] = mapped_column(Float)
 
 
+class EmailLog(Base):
+    __tablename__ = "email_logs"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    kind: Mapped[str] = mapped_column(String(30))  # registration_decision | admin_notice | password_reset
+    recipients: Mapped[str] = mapped_column(String(500))
+    subject: Mapped[str] = mapped_column(String(200))
+    sent_by: Mapped[Optional[str]] = mapped_column(String(150))  # who triggered the email
+    body: Mapped[Optional[str]] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(10))  # sent | failed
+    error: Mapped[Optional[str]] = mapped_column(Text)
+    sent_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+
+
 class VendorTemplate(Base):
     __tablename__ = "vendor_templates"
     id: Mapped[int] = mapped_column(primary_key=True)
