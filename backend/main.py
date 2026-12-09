@@ -302,9 +302,15 @@ class DecisionBody(BaseModel):
 
 
 @app.get("/admin/registrations")
-def pending_registrations(db: Session = Depends(get_db), u: User = Depends(require(ADMIN))):
-    users = db.query(User).filter(User.status == "pending").order_by(User.id).all()
+def list_registrations(status: Optional[str] = None,
+                       db: Session = Depends(get_db),
+                       u: User = Depends(require(ADMIN))):
+    q = db.query(User).filter(User.status.in_(["pending", "active", "rejected"]))
+    if status in ("pending", "active", "rejected"):
+        q = q.filter(User.status == status)
+    users = q.order_by(User.id.desc()).all()
     return [{"user_id": x.id, "name": x.name, "email": x.email, "role": x.role,
+             "status": x.status,
              "created_at": x.created_at.isoformat() + "Z"} for x in users]
 
 def _mail_conf():
