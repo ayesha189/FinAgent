@@ -88,6 +88,37 @@ def _ocr_image(img, single_pass=False):
     return "\n".join(lines)
 
 
+def _read_eml(data: bytes) -> str:
+    """Email file -> plain text. Decodes base64 / quoted-printable bodies and text attachments.
+    Also handles a file whose whole content is base64 text."""
+    import base64
+    from email import policy
+    from email.parser import BytesParser
+
+    def parse(b: bytes) -> str:
+        msg = BytesParser(policy=policy.default).parsebytes(b)
+        parts = []
+        body = msg.get_body(preferencelist=("plain", "html"))
+        if body is not None:
+            t = body.get_content()
+            if body.get_content_type() == "text/html":
+                t = re.sub(r"<[^>]+>", " ", t)             # drop HTML tags
+            parts.append(t)
+        for att in msg.iter_attachments():
+            if att.get_content_maintype() == "text":
+                parts.append(att.get_content())
+        return "\n".join(parts).strip()
+
+    stripped = b"".join(data.split())
+    if stripped and re.fullmatch(rb"[A-Za-z0-9+/=]+", stripped) and len(stripped) % 4 == 0:
+        try:                                               # whole file is base64
+            raw = base64.b64decode(stripped, validate=True)
+            return parse(raw) or raw.decode("utf-8", errors="ignore")
+        except Exception:
+            pass
+    return parse(data) or data.decode("utf-8", errors="ignore")
+
+
 def read_text(filename: str, data: bytes, single_pass: bool = False, max_pages: int = 3):
     """Step 1 of two-step reading. Returns (text, ocr_used)."""
     name = filename.lower()
@@ -104,6 +135,8 @@ def read_text(filename: str, data: bytes, single_pass: bool = False, max_pages: 
         if name.endswith((".png", ".jpg", ".jpeg")):
             from PIL import Image
             return _ocr_image(Image.open(io.BytesIO(data)), single_pass), True
+        if name.endswith(".eml"):                      # email file: decode base64 / quoted-printable bodies
+            return _read_eml(data), False
         return data.decode("utf-8", errors="ignore"), False
     except Exception:
         return "", False  # unreadable -> goes to the manual entry queue
