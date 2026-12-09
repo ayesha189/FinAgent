@@ -63,7 +63,7 @@ export const AdminOverviewPage: React.FC<AdminOverviewPageProps> = ({ onNavigate
       const [u, v, p] = await Promise.all([
         getJson('/admin/users'),
         getJson('/admin/vendors'),
-        getJson('/admin/registrations'),
+        getJson('/admin/registrations?status=pending'),
       ]);
       setUsers(u);
       setVendors(v);

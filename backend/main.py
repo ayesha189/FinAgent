@@ -54,10 +54,14 @@ async def lifespan(app):
 
 app = FastAPI(title="FinAgent Backend", lifespan=lifespan)
 app.add_middleware(
-       CORSMiddleware,
-       allow_origins=["http://localhost:3000", "http://localhost:5173"],
-       allow_methods=["*"],
-       allow_headers=["*"],
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:3000",
+        "http://localhost:5173",
+        os.getenv("FRONTEND_URL", "http://localhost:3000").rstrip("/"),
+    ],
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 app.include_router(reporting.router)
 
@@ -289,7 +293,7 @@ async def send_reset_email(to_email: str, name: str, token: str):
             f"{link}\n\n"
             f"If you did not ask for this, you can ignore this email. Your password will not change.\n\n"
             f"Regards,\nFinAgent Team")
-    await _send_mail([to_email], "Reset your FinAgent password", body)
+    await _send_mail([to_email], "Reset your FinAgent password", body, "password_reset", "System: password reset request")
 
 
 @app.post("/auth/password-reset/request")
@@ -432,9 +436,15 @@ class DecisionBody(BaseModel):
 
 
 @app.get("/admin/registrations")
-def pending_registrations(db: Session = Depends(get_db), u: User = Depends(require(ADMIN))):
-    users = db.query(User).filter(User.status == "pending").order_by(User.id).all()
+def list_registrations(status: Optional[str] = None,
+                       db: Session = Depends(get_db),
+                       u: User = Depends(require(ADMIN))):
+    q = db.query(User).filter(User.status.in_(["pending", "active", "rejected"]))
+    if status in ("pending", "active", "rejected"):
+        q = q.filter(User.status == status)
+    users = q.order_by(User.id.desc()).all()
     return [{"user_id": x.id, "name": x.name, "email": x.email, "role": x.role,
+             "status": x.status,
              "created_at": x.created_at.isoformat() + "Z"} for x in users]
 
 def _mail_conf():
@@ -450,18 +460,38 @@ def _mail_conf():
     )
 
 
-async def _send_mail(recipients: list, subject: str, body: str):
-    """One place that sends mail. A failure is only printed, it never blocks the request."""
+async def _send_mail(recipients: list, subject: str, body: str, kind: str = "other", by: Optional[str] = None):
+    """One place that sends mail. A failure never blocks the request; every attempt is saved in email_logs."""
+    status, error = "sent", None
     try:
         message = MessageSchema(subject=subject, recipients=recipients, body=body,
                                 subtype=MessageType.plain)
         await FastMail(_mail_conf()).send_message(message)
     except Exception as e:
+        status, error = "failed", str(e)[:1000]
         print(f"[mail] could not send email to {recipients}: {e}")
+    try:
+        with SessionLocal() as db:
+            # password reset links work as a login, so their body is never stored
+            db.add(EmailLog(kind=kind, recipients=", ".join(recipients)[:500], subject=subject[:200], sent_by=by,
+                            body=None if kind == "password_reset" else body, status=status, error=error))
+            db.commit()
+    except Exception as e:
+        print(f"[mail] could not save the email log: {e}")
+
+
+@app.get("/admin/emails")
+def email_log(limit: int = 200, status: Optional[str] = None, db: Session = Depends(get_db),
+              u: User = Depends(require(ADMIN))):
+    q = db.query(EmailLog)
+    if status in ("sent", "failed"):
+        q = q.filter(EmailLog.status == status)
+    return [{**row(e), "sent_at": e.sent_at.isoformat() + "Z"}
+            for e in q.order_by(EmailLog.id.desc()).limit(min(max(limit, 1), 500)).all()]
 
 
 async def send_decision_email(to_email: str, name: str, decision: str, role: str,
-                              reason: Optional[str] = None):
+                              reason: Optional[str] = None, by: Optional[str] = None):
     if decision == "approve":
         subject = "Your FinAgent account has been approved"
         body = (f"Hello {name},\n\n"
@@ -476,7 +506,7 @@ async def send_decision_email(to_email: str, name: str, decision: str, role: str
                 f"{reason_line}"
                 f"Please contact your administrator if you think this is a mistake.\n\n"
                 f"Regards,\nFinAgent Team")
-    await _send_mail([to_email], subject, body)
+    await _send_mail([to_email], subject, body, "registration_decision", by)
 
 async def send_admin_notice_email(admin_emails: list, name: str, email: str, role: str):
     link = os.getenv("FRONTEND_URL", "http://localhost:3000") + "/admin/registrations"
@@ -488,7 +518,7 @@ async def send_admin_notice_email(admin_emails: list, name: str, email: str, rol
             f"Requested role: {role.replace('_', ' ').title()}\n\n"
             f"Review it here: {link}\n\n"
             f"Regards,\nFinAgent System")
-    await _send_mail(admin_emails, subject, body)
+    await _send_mail(admin_emails, subject, body, "admin_notice", f"System: new registration by {name}")
 
 @app.patch("/admin/registrations/{uid}")
 def decide_registration(uid: int, b: DecisionBody, background: BackgroundTasks,
@@ -507,7 +537,7 @@ def decide_registration(uid: int, b: DecisionBody, background: BackgroundTasks,
     reason = b.reason.strip() if (b.decision == "reject" and b.reason and b.reason.strip()) else None
     detail = f"{t.email} | reason: {reason}" if reason else t.email
     audit.log(db, u.id, f"registration_{b.decision}", "user", uid, detail)
-    background.add_task(send_decision_email, t.email, t.name, b.decision, t.role, reason)
+    background.add_task(send_decision_email, t.email, t.name, b.decision, t.role, reason, f"Admin: {u.name}")
     return {"user_id": uid, "status": t.status}
 
 
@@ -811,7 +841,7 @@ class LedgerIn(BaseModel):
     entry_type: Literal["revenue", "expense"]
     category: str = Field(default="general", min_length=1, max_length=50)
     # The type (revenue / expense) carries the direction, so the amount is always positive.
-    amount: float = Field(gt=0, allow_inf_nan=False)
+    amount: float = Field(gt=0, allow_inf_nan=False, description="Must be greater than zero")
 
     @field_validator("category")
     @classmethod
@@ -820,7 +850,6 @@ class LedgerIn(BaseModel):
         if not v:
             raise ValueError("Category cannot be blank")
         return v
-
 
 def rematch_for_po(db, po, user_id, trigger):
     """A PO or GRN was just added. Re-run ONLY the three-way match for invoices that are waiting in review

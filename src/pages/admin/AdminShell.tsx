@@ -2,6 +2,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useLocation, useNavigate, Outlet } from 'react-router-dom';
 import { AdminIcon, AdminIconName } from './AdminIcons';
+import { api } from '../../utils/api';
 import systemLogo from '../../assets/images/finagent_system_logo.jpg';
 import { clearSession } from '../../utils/api';
 
@@ -24,6 +25,7 @@ const NAV_GROUPS: NavGroup[] = [
       { to: '/admin/users', label: 'User Management', icon: 'users' },
       { to: '/admin/vendors', label: 'Vendor & Blacklist', icon: 'shield' },
       { to: '/admin/vendor-templates', label: 'Vendor Templates', icon: 'policy' },
+      { to: '/admin/requests', label: 'Pending Requests', icon: 'users' },
     ],
   },
   {
@@ -32,6 +34,7 @@ const NAV_GROUPS: NavGroup[] = [
       { to: '/admin/policies-ai', label: 'Thresholds & Policies', icon: 'policy' },
       { to: '/admin/tax-kb', label: 'Tax Knowledge Base', icon: 'tax' },
       { to: '/admin/monitoring-audit', label: 'Monitoring & Audit', icon: 'monitor' },
+      { to: '/admin/emails', label: 'Email Log', icon: 'mail' },
       { to: '/admin/deadlines', label: 'Statutory Deadlines', icon: 'calendar' },
     ],
   },
@@ -46,6 +49,8 @@ const ROUTE_TITLES: Record<string, string> = {
   '/admin/tax-kb': 'Tax Knowledge Base (FBR & PRA)',
   '/admin/monitoring-audit': 'Monitoring, Stuck Tasks & Audit Trail',
   '/admin/deadlines': 'Statutory Filing Deadlines & Alerts',
+  '/admin/requests': 'Pending Registration Approvals',
+  '/admin/emails': 'Email Log',
 };
 
 export interface AdminShellProps {
@@ -66,9 +71,24 @@ export const AdminShell: React.FC<AdminShellProps> = ({
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
+  const [me, setMe] = useState<{ name: string; email: string } | null>(null);
+  const [pendingCount, setPendingCount] = useState(0);
+  const [failedMailCount, setFailedMailCount] = useState(0);
 
   const profileRef = useRef<HTMLDivElement>(null);
   const notificationsRef = useRef<HTMLDivElement>(null);
+
+  // Real account details and real alert counts (refreshed on every page change)
+  useEffect(() => {
+    api('/auth/me').then((u) => setMe({ name: u.name, email: u.email })).catch(() => { });
+  }, []);
+  useEffect(() => {
+    api<unknown[]>('/admin/registrations?status=pending').then((r) => setPendingCount(r.length)).catch(() => { });
+    api<unknown[]>('/admin/emails?status=failed&limit=50').then((r) => setFailedMailCount(r.length)).catch(() => { });
+  }, [currentPath]);
+  const alertCount = pendingCount + failedMailCount;
+  const displayName = me?.name ?? 'Administrator';
+  const initials = displayName.split(/\s+/).map((w) => w[0]).join('').slice(0, 2).toUpperCase();
 
   // Close menus & scroll to top on path change
   useEffect(() => {
@@ -166,10 +186,10 @@ export const AdminShell: React.FC<AdminShellProps> = ({
 
         {/* Sidebar Administrator Profile */}
         <div className="sidebar-profile">
-          <span className="avatar">SA</span>
+          <span className="avatar">{initials}</span>
           <div>
-            <strong>System Administrator</strong>
-            <small>admin@finagent.pk</small>
+            <strong>{displayName}</strong>
+            <small>{me?.email ?? ''}</small>
           </div>
         </div>
       </aside>
@@ -207,18 +227,25 @@ export const AdminShell: React.FC<AdminShellProps> = ({
                 type="button"
               >
                 <AdminIcon name="bell" />
-                <em>3</em>
+                {alertCount > 0 && <em>{alertCount}</em>}
               </button>
 
               {notificationsOpen && (
                 <div className="popover notification-popover">
-                  <strong>Administrator Alerts (FR-DN-04)</strong>
-                  <p>
-                    <b style={{ color: 'var(--red)' }}>1 stuck task</b> detected in Orchestrator queue (INV-PK-891).
-                  </p>
-                  <p>
-                    <b>FBR Sec 165 Withholding Statement</b> is due today.
-                  </p>
+                  <strong>Administrator Alerts</strong>
+                  {alertCount === 0 && <p>No new alerts.</p>}
+                  {pendingCount > 0 && (
+                    <p>
+                      <b>{pendingCount} registration{pendingCount > 1 ? 's' : ''}</b> waiting for approval.{' '}
+                      <a href="/admin/requests">Review</a>
+                    </p>
+                  )}
+                  {failedMailCount > 0 && (
+                    <p>
+                      <b style={{ color: 'var(--red)' }}>{failedMailCount} email{failedMailCount > 1 ? 's' : ''} failed</b> to send.{' '}
+                      <a href="/admin/emails">View</a>
+                    </p>
+                  )}
                 </div>
               )}
             </div>
@@ -233,10 +260,10 @@ export const AdminShell: React.FC<AdminShellProps> = ({
                 }}
                 type="button"
               >
-                <span className="avatar">SA</span>
+                <span className="avatar">{initials}</span>
                 <span>
-                  <strong>System Administrator</strong>
-                  <small>admin@finagent.pk</small>
+                  <strong>{displayName}</strong>
+                  <small>{me?.email ?? ''}</small>
                 </span>
                 <AdminIcon name="chevron" size={15} />
               </button>
