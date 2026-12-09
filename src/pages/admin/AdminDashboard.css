@@ -611,31 +611,51 @@ a:focus-visible {
   font-size: 7px
 }
 
+/* Sidebar profile card: avatar and name/role sit together, left aligned */
 .sidebar-profile {
   align-items: center;
-  gap: 9px;
-  padding: 16px 7px 0;
+  justify-content: flex-start;
+  gap: 11px;
+  margin-top: 12px;
+  padding: 12px;
+  background: #0a4c83;
+  border: 1px solid #226b99;
+  border-radius: 8px;
   display: flex
 }
 
 .sidebar-profile .avatar {
+  width: 36px;
+  height: 36px;
   color: var(--white);
-  background: var(--green)
+  background: var(--green);
+  font-size: 11px
+}
+
+.sidebar-profile>div {
+  flex: 1;
+  min-width: 0;
+  text-align: left
 }
 
 .sidebar-profile strong,
 .sidebar-profile small {
-  display: block
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap
 }
 
 .sidebar-profile strong {
-  font-size: 10px
+  color: #fff;
+  font-size: 12px;
+  line-height: 1.3
 }
 
 .sidebar-profile small {
   color: #91b6c9;
   margin-top: 2px;
-  font-size: 8px
+  font-size: 10px
 }
 
 .drawer-scrim {
