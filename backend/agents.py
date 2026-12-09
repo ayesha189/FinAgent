@@ -121,7 +121,6 @@ def _ocr_image(img, single_pass=False):
         chunks = list(ex.map(lambda a: _tess(*a), extra))   # tesseract is an external program: threads run in parallel
     return _merge_ocr([first] + chunks)
 
-
 def read_text(filename: str, data: bytes, single_pass: bool = False, max_pages: int = 3):
     """Step 1 of two-step reading. Returns (text, ocr_used)."""
     name = filename.lower()
@@ -152,9 +151,19 @@ _EML_ATTACH_EXT = (".pdf", ".png", ".jpg", ".jpeg", ".txt")
 
 def _read_eml(data: bytes, single_pass: bool = False, max_pages: int = 3):
     """Email: body text plus the text/OCR of PDF / image / txt attachments. Headers (From, Date) are left out
-    on purpose, because 'From:' and 'Date:' lines would be mistaken for the vendor and the invoice date."""
+    on purpose, because 'From:' and 'Date:' lines would be mistaken for the vendor and the invoice date.
+    A file whose whole content is base64 text is decoded first."""
+    import base64
     from email import policy
     from email.parser import BytesParser
+
+    stripped = b"".join(data.split())
+    if stripped and re.fullmatch(rb"[A-Za-z0-9+/=]+", stripped) and len(stripped) % 4 == 0:
+        try:                                               # whole file is base64
+            data = base64.b64decode(stripped, validate=True)
+        except Exception:
+            pass
+
     msg = BytesParser(policy=policy.default).parsebytes(data)
     parts, ocr_used = [], False
     body = msg.get_body(preferencelist=("plain", "html"))
@@ -174,7 +183,8 @@ def _read_eml(data: bytes, single_pass: bool = False, max_pages: int = 3):
             t, o = read_text(fn, payload, single_pass, max_pages)
             parts.append(t)
             ocr_used = ocr_used or o
-    return "\n".join(p for p in parts if p and p.strip()), ocr_used
+    text = "\n".join(p for p in parts if p and p.strip())
+    return text or data.decode("utf-8", errors="ignore"), ocr_used
 
 
 # ---------------------------------------------------------------- Dates
