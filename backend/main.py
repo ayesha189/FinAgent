@@ -549,21 +549,18 @@ class POIn(BaseModel):
     vendor_name: str
     po_number: str
     po_date: Optional[date] = None
-    total_amount: float
-
+    total_amount: float = Field(gt=0)
 
 class GRNIn(BaseModel):
     po_number: str
     grn_number: str
     received_date: Optional[date] = None
-    received_amount: float
-
-
+    received_amount: float = Field(gt=0)
 class LedgerIn(BaseModel):
     entry_date: date
     entry_type: str   # revenue | expense
     category: str = "general"
-    amount: float
+    amount: float = Field(gt=0, description="Must be greater than zero")
 
 
 @app.post("/purchase-orders")
