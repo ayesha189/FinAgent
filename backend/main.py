@@ -108,6 +108,7 @@ def login(body: LoginIn, db: Session = Depends(get_db)):
     audit.log(db, user.id, "login", "user", user.id)
     return {"access_token": create_token(user), "token_type": "bearer", "role": user.role, "name": user.name}
 
+
 # Plain ASCII emails only: no emojis, spaces or look-alike characters.
 EMAIL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._%+-]{0,62}[A-Za-z0-9])?@"
                       r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*"
@@ -156,7 +157,9 @@ class RegisterIn(BaseModel):
             raise ValueError("Password cannot be blank")
         return v
 
+
 NTN_PATTERN = re.compile(r"^[0-9-]{7,15}$")
+
 
 @app.post("/auth/register", status_code=201)
 def register(b: RegisterIn, background: BackgroundTasks, db: Session = Depends(get_db)):
@@ -174,6 +177,7 @@ def register(b: RegisterIn, background: BackgroundTasks, db: Session = Depends(g
     if admin_emails:
         background.add_task(send_admin_notice_email, admin_emails, nu.name, nu.email, nu.role)
     return {"ok": True}
+
 
 class ResetRequestIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -294,6 +298,7 @@ def patch_user(uid: int, b: UserPatch, db: Session = Depends(get_db), u: User = 
     audit.log(db, u.id, "update_user", "user", uid, b.model_dump_json(exclude={"password"}))
     return {"ok": True}
 
+
 class DecisionBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     decision: Literal["approve", "reject"]
@@ -312,6 +317,7 @@ def list_registrations(status: Optional[str] = None,
     return [{"user_id": x.id, "name": x.name, "email": x.email, "role": x.role,
              "status": x.status,
              "created_at": x.created_at.isoformat() + "Z"} for x in users]
+
 
 def _mail_conf():
     return ConnectionConfig(
@@ -374,6 +380,7 @@ async def send_decision_email(to_email: str, name: str, decision: str, role: str
                 f"Regards,\nFinAgent Team")
     await _send_mail([to_email], subject, body, "registration_decision", by)
 
+
 async def send_admin_notice_email(admin_emails: list, name: str, email: str, role: str):
     link = os.getenv("FRONTEND_URL", "http://localhost:3000") + "/admin/registrations"
     subject = "New FinAgent registration waiting for approval"
@@ -385,6 +392,7 @@ async def send_admin_notice_email(admin_emails: list, name: str, email: str, rol
             f"Review it here: {link}\n\n"
             f"Regards,\nFinAgent System")
     await _send_mail(admin_emails, subject, body, "admin_notice", f"System: new registration by {name}")
+
 
 @app.patch("/admin/registrations/{uid}")
 def decide_registration(uid: int, b: DecisionBody, background: BackgroundTasks,
@@ -495,6 +503,7 @@ def patch_vendor(vid: int, b: dict, db: Session = Depends(get_db), u: User = Dep
     audit.log(db, u.id, "update_vendor", "vendor", vid, json.dumps(b))
     return row(v)
 
+
 TEMPLATE_FIELDS = ("invoice_number", "invoice_date", "due_date", "total_amount", "tax_amount", "po_number")
 
 
@@ -544,6 +553,8 @@ def save_template(b: TemplateIn, db: Session = Depends(get_db), u: User = Depend
     audit.log(db, u.id, "save_vendor_template", "vendor_template", t.id,
               f"{name}, fields={sorted(b.patterns)}, active={b.active}")
     return {**row(t), "patterns": b.patterns}
+
+
 # =============================================================== PO / GRN / LEDGER (master data)
 class POIn(BaseModel):
     vendor_name: str
@@ -551,11 +562,14 @@ class POIn(BaseModel):
     po_date: Optional[date] = None
     total_amount: float = Field(gt=0)
 
+
 class GRNIn(BaseModel):
     po_number: str
     grn_number: str
     received_date: Optional[date] = None
     received_amount: float = Field(gt=0)
+
+
 class LedgerIn(BaseModel):
     entry_date: date
     entry_type: str   # revenue | expense
@@ -617,6 +631,7 @@ REQUIRED = ("vendor_name", "invoice_number", "total_amount")
 def invoice_ready(inv):
     return all(getattr(inv, k) not in (None, "") for k in REQUIRED)
 
+
 ALLOWED_EXT = {".pdf", ".png", ".jpg", ".jpeg", ".txt", ".eml"}
 MAX_BYTES = 10 * 1024 * 1024
 MAGIC = {".pdf": b"%PDF", ".png": b"\x89PNG", ".jpg": b"\xff\xd8", ".jpeg": b"\xff\xd8", ".xlsx": b"PK"}
@@ -637,6 +652,7 @@ async def read_validated(file: UploadFile, allowed=ALLOWED_EXT):
     if ext in MAGIC and not data.startswith(MAGIC[ext]):
         raise HTTPException(400, "File content does not match its extension")
     return bytes(data), ext
+
 
 @app.post("/invoices/upload")
 async def upload_invoice(file: UploadFile = File(...), db: Session = Depends(get_db),
@@ -666,6 +682,7 @@ async def upload_invoice(file: UploadFile = File(...), db: Session = Depends(get
     return {"invoice_id": inv.id, "status": inv.processing_status, "confidence": conf,
             "llm_used": llm_used, "method": method, "ocr_used": ocr,
             "field_checks": checks, "warnings": warnings, "fields": fields}
+
 
 @app.put("/invoices/{iid}/fields")
 def correct_fields(iid: int, b: InvoiceFields, db: Session = Depends(get_db), u: User = Depends(require(FO))):
@@ -794,6 +811,7 @@ def list_invoices(status: Optional[str] = None, db: Session = Depends(get_db),
         q = q.filter(Invoice.processing_status == status)
     return [row(i) for i in q.order_by(Invoice.id.desc()).all()]
 
+
 @app.get("/invoices/due-soon")
 def due_soon(days: int = 7, db: Session = Depends(get_db),
              u: User = Depends(require(FO, ADMIN))):
@@ -810,6 +828,7 @@ def due_soon(days: int = 7, db: Session = Depends(get_db),
         d["days_left"], d["overdue"] = left, left < 0
         out.append(d)
     return out
+
 
 @app.get("/invoices/{iid}")
 def get_invoice(iid: int, db: Session = Depends(get_db), u: User = Depends(require(FO, ADMIN, AUDITOR))):
@@ -896,7 +915,7 @@ async def reconcile_upload(file: UploadFile = File(...), db: Session = Depends(g
     bank_rows = [b for b in bank_rows
                  if _key(b["reference"], b["date"], b["amount"], b["description"]) not in stored]
     skipped = total_rows - len(bank_rows)
-        if not bank_rows:
+    if not bank_rows:
         return {"summary": {}, "results": [], "skipped": skipped, "notes": notes,
                 "message": f"All {skipped} transaction(s) in this statement were already imported. Nothing new to reconcile."}
 
@@ -913,7 +932,7 @@ async def reconcile_upload(file: UploadFile = File(...), db: Session = Depends(g
         db.add(bt); db.flush()
         bank_ids[idx] = bt.id
         reporting.post_bank_credit(db, bt)
-        for r in results:
+    for r in results:
         bank_tx_id = bank_ids.get(r["bank_index"])
         if bank_tx_id is None and r["payment_id"]:
             # Payment with no bank line: record it once, not again on every later statement
