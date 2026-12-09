@@ -13,6 +13,8 @@ import audit
 import uuid
 import uploads
 import agents
+import po_grn_extract
+import template_learning
 import reporting
 from database import Base, engine, get_db, SessionLocal
 from models import *
@@ -26,6 +28,13 @@ DEFAULT_SETTINGS = {"approval_limit": 500000, "risk_limit": 40,
 @asynccontextmanager
 async def lifespan(app):
     Base.metadata.create_all(engine)
+    with engine.begin() as conn:   # create_all does not add new columns to an existing table
+        conn.execute(text("ALTER TABLE complaints ADD COLUMN IF NOT EXISTS status VARCHAR(10) NOT NULL DEFAULT 'open'"))
+        conn.execute(text("ALTER TABLE complaints ADD COLUMN IF NOT EXISTS resolved_at TIMESTAMP"))
+        conn.execute(text("ALTER TABLE invoices ADD COLUMN IF NOT EXISTS document_text TEXT"))
+        conn.execute(text("ALTER TABLE vendor_templates ADD COLUMN IF NOT EXISTS source VARCHAR(10) NOT NULL DEFAULT 'admin'"))
+        conn.execute(text("ALTER TABLE vendor_templates ADD COLUMN IF NOT EXISTS status VARCHAR(12) NOT NULL DEFAULT 'ready'"))
+        conn.execute(text("ALTER TABLE vendor_templates ADD COLUMN IF NOT EXISTS learned_from INTEGER"))
     with SessionLocal() as db:
         # First-time users are created ONLY if SEED_PASSWORD is set (no passwords are kept in code).
         seed_pw = os.getenv("SEED_PASSWORD")
@@ -38,6 +47,7 @@ async def lifespan(app):
         for k, v in DEFAULT_SETTINGS.items():
             if not db.get(Setting, k):
                 db.add(Setting(key=k, value=v))
+        tidy_unmatched_ledger(db)   # one-time cleanup of duplicate rows from earlier uploads
         db.commit()
     yield
 
@@ -169,6 +179,95 @@ def register(b: RegisterIn, background: BackgroundTasks, db: Session = Depends(g
                     .filter(User.role == ADMIN, User.status == "active").all()]
     if admin_emails:
         background.add_task(send_admin_notice_email, admin_emails, nu.name, nu.email, nu.role)
+    return {"ok": True}
+
+class ComplaintIn(BaseModel):
+    name: str
+    email: str
+    recipient: Literal["admin", "ayesha", "both"]
+    message: str = Field(min_length=1, max_length=5000)
+
+    @field_validator("name")
+    @classmethod
+    def _name(cls, v):
+        return valid_name(v)
+
+    @field_validator("email")
+    @classmethod
+    def _email(cls, v):
+        return valid_email(v)
+
+    @field_validator("message")
+    @classmethod
+    def _message(cls, v):
+        v = v.strip()
+        if not v:
+            raise ValueError("Message cannot be blank")
+        return v
+
+
+def complaint_out(c):
+    return {"complaint_id": c.id, "name": c.name, "email": c.email, "recipient": c.recipient,
+            "message": c.message, "created_at": c.created_at.isoformat() + "Z",
+            "status": c.status,
+            "resolved_at": c.resolved_at.isoformat() + "Z" if c.resolved_at else None}
+
+
+@app.post("/auth/complaints", status_code=201)
+def add_complaint(b: ComplaintIn, db: Session = Depends(get_db)):
+    # No login needed, so limit repeat messages from one email
+    recent = db.query(Complaint).filter(
+        Complaint.email == b.email,
+        Complaint.created_at > datetime.utcnow() - timedelta(hours=1)).count()
+    if recent >= 5:
+        raise HTTPException(429, "Too many messages. Please try again later.")
+    c = Complaint(**b.model_dump())
+    db.add(c); db.commit()
+    audit.log(db, None, "create_complaint", "complaint", c.id, c.email)
+    return complaint_out(c)
+
+
+@app.get("/admin/complaints")
+def list_complaints(db: Session = Depends(get_db), u: User = Depends(require(ADMIN))):
+    return [complaint_out(c) for c in db.query(Complaint).order_by(Complaint.id.desc()).all()]
+
+
+class ComplaintStatusIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    status: Literal["open", "resolved"]
+
+
+def _complaint_label(c):
+    """Short text for the audit log, kept even after the complaint row is deleted."""
+    first = c.message.strip().splitlines()[0][:80] if c.message.strip() else ""
+    return f"{c.email} | {first}"
+
+
+@app.patch("/admin/complaints/{cid}")
+def set_complaint_status(cid: int, b: ComplaintStatusIn, db: Session = Depends(get_db),
+                         u: User = Depends(require(ADMIN))):
+    c = db.get(Complaint, cid)
+    if not c:
+        raise HTTPException(404, "Complaint not found")
+    c.status = b.status
+    c.resolved_at = datetime.utcnow() if b.status == "resolved" else None
+    db.commit()
+    audit.log(db, u.id, "resolve_complaint" if b.status == "resolved" else "reopen_complaint",
+              "complaint", cid, _complaint_label(c))
+    return complaint_out(c)
+
+
+@app.delete("/admin/complaints/{cid}")
+def delete_complaint(cid: int, db: Session = Depends(get_db), u: User = Depends(require(ADMIN))):
+    c = db.get(Complaint, cid)
+    if not c:
+        raise HTTPException(404, "Complaint not found")
+    if c.status != "resolved":
+        raise HTTPException(409, "Mark the complaint as resolved before deleting it")
+    label = _complaint_label(c)
+    db.delete(c)
+    db.commit()
+    audit.log(db, u.id, "delete_complaint", "complaint", cid, label)
     return {"ok": True}
 
 class ResetRequestIn(BaseModel):
@@ -516,6 +615,141 @@ class TemplateIn(BaseModel):
     active: bool = True
 
 
+def check_patterns(patterns: dict):
+    """Same rules for saving and for testing a template."""
+    for k, pat in patterns.items():
+        if k not in TEMPLATE_FIELDS:
+            raise HTTPException(422, f"Unknown field '{k}'. Allowed: {', '.join(TEMPLATE_FIELDS)}")
+        if len(pat) > 200:
+            raise HTTPException(422, f"Pattern for '{k}' is too long (max 200 characters)")
+        try:
+            rx = re.compile(pat, re.I)
+        except re.error as e:
+            raise HTTPException(422, f"Pattern for '{k}' is not a valid regex: {e}")
+        if rx.groups != 1:
+            raise HTTPException(422, f"Pattern for '{k}' must have exactly one capture group ( ... )")
+
+
+class TemplateTestIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    vendor_name: str = Field(min_length=2, max_length=200)
+    patterns: dict[str, str]
+    sample_text: str = Field(min_length=1, max_length=20000)
+
+
+@app.post("/admin/vendor-templates/test")
+def test_template(b: TemplateTestIn, u: User = Depends(require(ADMIN))):
+    """Dry run: shows what a template would read from pasted text. Saves nothing."""
+    if not b.patterns:
+        raise HTTPException(422, "Add at least one field pattern to test")
+    check_patterns(b.patterns)
+    name = b.vendor_name.strip()
+    vendor_found = name.lower() in b.sample_text.lower()
+    # The vendor name is appended so each pattern can be checked even when the name is missing from the sample.
+    got = agents.template_fields(b.sample_text + "\n" + name, [{"vendor_name": name, "patterns": b.patterns}])
+    fields = {k: (str(got[k]) if k in got else None) for k in b.patterns}
+    return {"vendor_found": vendor_found, "fields": fields,
+            "applies": vendor_found and any(v is not None for v in fields.values())}
+
+
+class TemplatePickIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    vendor_name: str = Field(default="", max_length=200)
+    field: str
+    selected: str = Field(min_length=1, max_length=200)
+    sample_text: str = Field(min_length=1, max_length=20000)
+    start: Optional[int] = Field(default=None, ge=0)
+
+
+@app.post("/admin/vendor-templates/from-selection")
+def template_from_selection(b: TemplatePickIn, u: User = Depends(require(ADMIN))):
+    """The administrator highlighted a value in the sample text: build the pattern for it. Saves nothing."""
+    if b.field not in TEMPLATE_FIELDS:
+        raise HTTPException(422, f"Unknown field '{b.field}'")
+    try:
+        pattern, value = template_learning.pattern_from_selection(
+            b.field, b.selected, b.sample_text, b.vendor_name, b.start)
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    check_patterns({b.field: pattern})
+    return {"field": b.field, "pattern": pattern, "value": value}
+
+
+@app.post("/admin/vendor-templates/read-sample")
+async def template_read_sample(file: UploadFile = File(...), u: User = Depends(require(ADMIN))):
+    """Reads a sample invoice (PDF, image, text or email) so the administrator can highlight values in it.
+    Nothing is stored."""
+    data, ext = await read_validated(file)
+    text, ocr = agents.read_text("sample" + ext, data)
+    text = (text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not text:
+        raise HTTPException(422, "No text could be read from this file. Try a clearer file, or paste the text instead.")
+    guess = None
+    try:
+        guess = agents.regex_fields(text).get("vendor_name")
+    except Exception:
+        pass
+    return {"text": text[:20000], "ocr_used": ocr, "vendor_guess": guess}
+
+
+def maybe_suggest_template(db, inv, user_id):
+    """After an approval: if this vendor has no template yet and enough confirmed invoices agree on a layout,
+    store a SUGGESTED template. It stays inactive until an administrator activates it. Never breaks the request."""
+    try:
+        name = (inv.vendor_name or "").strip()
+        if not name or inv.vendor_id is None:
+            return
+        if db.query(VendorTemplate).filter(func.lower(VendorTemplate.vendor_name) == name.lower()).first():
+            return                                      # already has a template, a suggestion or a dismissal
+        rows = (db.query(Invoice)
+                  .filter(Invoice.vendor_id == inv.vendor_id,
+                          Invoice.processing_status.in_(["approved", "paid"]),
+                          Invoice.document_text.isnot(None),
+                          Invoice.confidence_score >= get_settings(db)["ocr_confidence_min"])
+                  .order_by(Invoice.id.desc()).limit(5).all())
+        if len(rows) < template_learning.MIN_SAMPLES:
+            return
+        learned = template_learning.learn_template(name, [
+            {"text": r.document_text, "fields": {k: getattr(r, k) for k in TEMPLATE_FIELDS}} for r in rows])
+        if not learned:
+            return
+        t = VendorTemplate(vendor_name=name, patterns=json.dumps(learned["patterns"]), active=False,
+                           source="system", status="suggested", learned_from=learned["samples"])
+        db.add(t)
+        db.commit()
+        audit.log(db, user_id, "suggest_vendor_template", "vendor_template", t.id,
+                  f"system suggestion for {name}, learned from {learned['samples']} invoices, "
+                  f"fields={sorted(learned['patterns'])}")
+    except Exception as e:                              # learning is a bonus: never block an approval
+        db.rollback()
+        print(f"[template learning] skipped: {e}")
+
+
+def _suggestion(db, tid):
+    t = db.get(VendorTemplate, tid)
+    if not t or t.status != "suggested":
+        raise HTTPException(404, "No suggested template with this id")
+    return t
+
+
+@app.post("/admin/vendor-templates/{tid}/activate")
+def activate_template(tid: int, db: Session = Depends(get_db), u: User = Depends(require(ADMIN))):
+    t = _suggestion(db, tid)
+    t.status, t.active, t.updated_at = "ready", True, datetime.utcnow()
+    db.commit()
+    audit.log(db, u.id, "activate_vendor_template", "vendor_template", t.id, t.vendor_name)
+    return {**row(t), "patterns": json.loads(t.patterns)}
+
+
+@app.post("/admin/vendor-templates/{tid}/dismiss")
+def dismiss_template(tid: int, db: Session = Depends(get_db), u: User = Depends(require(ADMIN))):
+    t = _suggestion(db, tid)
+    t.status, t.active, t.updated_at = "dismissed", False, datetime.utcnow()
+    db.commit()
+    audit.log(db, u.id, "dismiss_vendor_template", "vendor_template", t.id, t.vendor_name)
+    return {"ok": True}
+
+
 @app.get("/admin/vendor-templates")
 def list_templates(db: Session = Depends(get_db), u: User = Depends(require(ADMIN))):
     return [{**row(t), "patterns": json.loads(t.patterns)}
@@ -527,23 +761,14 @@ def save_template(b: TemplateIn, db: Session = Depends(get_db), u: User = Depend
     name = b.vendor_name.strip()
     if not b.patterns:
         raise HTTPException(422, "At least one field pattern is required")
-    for k, pat in b.patterns.items():
-        if k not in TEMPLATE_FIELDS:
-            raise HTTPException(422, f"Unknown field '{k}'. Allowed: {', '.join(TEMPLATE_FIELDS)}")
-        if len(pat) > 200:
-            raise HTTPException(422, f"Pattern for '{k}' is too long (max 200 characters)")
-        try:
-            rx = re.compile(pat, re.I)
-        except re.error as e:
-            raise HTTPException(422, f"Pattern for '{k}' is not a valid regex: {e}")
-        if rx.groups != 1:
-            raise HTTPException(422, f"Pattern for '{k}' must have exactly one capture group ( ... )")
+    check_patterns(b.patterns)
     t = db.query(VendorTemplate).filter(func.lower(VendorTemplate.vendor_name) == name.lower()).first()
     if not t:
-        t = VendorTemplate(vendor_name=name)
+        t = VendorTemplate(vendor_name=name, source="admin")
         db.add(t)
     t.patterns = json.dumps(b.patterns)
     t.active = b.active
+    t.status = "ready"          # saved by an administrator (this also approves a system suggestion)
     t.updated_at = datetime.utcnow()
     db.commit()
     audit.log(db, u.id, "save_vendor_template", "vendor_template", t.id,
@@ -551,38 +776,149 @@ def save_template(b: TemplateIn, db: Session = Depends(get_db), u: User = Depend
     return {**row(t), "patterns": b.patterns}
 # =============================================================== PO / GRN / LEDGER (master data)
 class POIn(BaseModel):
-    vendor_name: str
-    po_number: str
+    vendor_name: str = Field(min_length=1, max_length=200)
+    po_number: str = Field(min_length=1, max_length=50)
     po_date: Optional[date] = None
-    total_amount: float
+    total_amount: float = Field(gt=0, allow_inf_nan=False)
+
+    @field_validator("vendor_name", "po_number")
+    @classmethod
+    def _strip(cls, v):
+        v = v.strip()
+        if not v:
+            raise ValueError("This field cannot be blank")
+        return v
 
 
 class GRNIn(BaseModel):
-    po_number: str
-    grn_number: str
+    po_number: str = Field(min_length=1, max_length=50)
+    grn_number: str = Field(min_length=1, max_length=50)
     received_date: Optional[date] = None
-    received_amount: float
+    received_amount: float = Field(gt=0, allow_inf_nan=False)
+
+    @field_validator("po_number", "grn_number")
+    @classmethod
+    def _strip(cls, v):
+        v = v.strip()
+        if not v:
+            raise ValueError("This field cannot be blank")
+        return v
 
 
 class LedgerIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     entry_date: date
-    entry_type: str   # revenue | expense
-    category: str = "general"
-    amount: float
+    entry_type: Literal["revenue", "expense"]
+    category: str = Field(default="general", min_length=1, max_length=50)
+    # The type (revenue / expense) carries the direction, so the amount is always positive.
+    amount: float = Field(gt=0, allow_inf_nan=False)
+
+    @field_validator("category")
+    @classmethod
+    def _category(cls, v):
+        v = v.strip()
+        if not v:
+            raise ValueError("Category cannot be blank")
+        return v
+
+
+def rematch_for_po(db, po, user_id, trigger):
+    """A PO or GRN was just added. Re-run ONLY the three-way match for invoices that are waiting in review
+    and carry this PO number (latest match missing_po / missing_grn / mismatch). Every new match result
+    is written to the audit log.
+    AUTO-APPROVE: if the invoice was sent to review ONLY because of the match (rule R4a) and the match is
+    now 'matched', the stored tax and risk results are run through the same arbitration table again
+    (SRS Table 8). If that gives 'approved' (tax valid, risk low, amount within the approval limit) the
+    invoice is approved and its voucher is issued. Anything else stays in review for the officer.
+    Returns a short list of what changed."""
+    s = get_settings(db)
+    grn = db.query(GoodsReceipt).filter_by(po_id=po.id).order_by(GoodsReceipt.id.desc()).first()
+    changed = []
+    waiting = db.query(Invoice).filter(Invoice.po_number == po.po_number,
+                                       Invoice.processing_status == "pending_review").all()
+    for inv in waiting:
+        last = db.query(ThreeWayMatch).filter_by(invoice_id=inv.id).order_by(ThreeWayMatch.id.desc()).first()
+        dec = db.query(OrchestratorDecision).filter_by(invoice_id=inv.id).order_by(OrchestratorDecision.id.desc()).first()
+        if not last or last.match_status not in ("missing_po", "missing_grn", "mismatch", "matched"):
+            continue                                   # not a match problem (e.g. utility: not_required)
+        only_match = bool(dec and dec.rule_applied == "R4a_match_discrepancy")
+        d = {"total_amount": inv.total_amount, "category": inv.category, "po_number": inv.po_number,
+             "po_required_above": s["po_required_above"]}
+        m = agents.three_way_match(d, row(po), row(grn) if grn else None)
+        same = (m["status"], m["po_id"], m["grn_id"]) == (last.match_status, last.po_id, last.grn_id)
+        if last.match_status == "matched" and not (same and only_match):
+            continue                                   # an already matched invoice is only retried if it is still stuck on R4a
+        item = {"invoice_id": inv.id, "invoice_number": inv.invoice_number,
+                "old_status": last.match_status, "new_status": m["status"], "auto_approved": False}
+        if not same:
+            db.add(ThreeWayMatch(invoice_id=inv.id, po_id=m["po_id"], grn_id=m["grn_id"],
+                                 match_status=m["status"], discrepancy_amount=m["discrepancy"],
+                                 details=m["details"]))
+            db.commit()
+            audit.log(db, user_id, "auto_rematch", "invoice", inv.id,
+                      f"{trigger}; match {last.match_status} -> {m['status']}; {m['details']}")
+        elif not (m["status"] == "matched" and only_match):
+            continue
+
+        if m["status"] == "matched" and only_match and inv.total_amount:
+            t = db.query(TaxDecision).filter_by(invoice_id=inv.id).order_by(TaxDecision.id.desc()).first()
+            r = db.query(RiskAssessment).filter_by(invoice_id=inv.id).order_by(RiskAssessment.id.desc()).first()
+            if t and r:
+                res = {"match": m,
+                       "tax": {"status": t.decision_status, "confidence": t.confidence_score,
+                               "explanation": t.explanation},
+                       "risk": {"flag": r.flag_type, "explanation": r.explanation}}
+                rule, action, reason = agents.arbitrate(res, [], inv.total_amount, s["approval_limit"])
+                if action == "approved":
+                    why = ("PO/GRN were added after processing and the three-way match now agrees. "
+                           "Tax valid, risk low, amount within the approval limit.")
+                    db.add(OrchestratorDecision(invoice_id=inv.id, rule_applied="R5_auto_approve_rematch",
+                                                final_action="approved", reason=why))
+                    inv.processing_status = "approved"
+                    db.commit()
+                    audit.log(db, user_id, "auto_approve_after_rematch", "invoice", inv.id, f"{trigger}; {why}")
+                    v = issue_voucher(db, inv, None)
+                    audit.log(db, user_id, "voucher_issued", "payment", v["payment_id"], v["voucher_number"])
+                    maybe_suggest_template(db, inv, user_id)
+                    item["auto_approved"], item["voucher_number"] = True, v["voucher_number"]
+        changed.append(item)
+    return changed
 
 
 @app.post("/purchase-orders")
 def add_po(b: POIn, db: Session = Depends(get_db), u: User = Depends(require(FO, ADMIN))):
+    if db.query(PurchaseOrder).filter_by(po_number=b.po_number).first():
+        raise HTTPException(409, f"PO {b.po_number} already exists")
     v = get_or_create_vendor(db, b.vendor_name)
     po = PurchaseOrder(vendor_id=v.id, po_number=b.po_number, po_date=b.po_date, total_amount=b.total_amount)
     db.add(po); db.commit()
     audit.log(db, u.id, "create_po", "purchase_order", po.id, b.po_number)
-    return row(po)
+    rematched = rematch_for_po(db, po, u.id, f"PO {po.po_number} added")
+    return {**row(po), "rematched_invoices": rematched}
 
 
 @app.get("/purchase-orders")
 def list_po(db: Session = Depends(get_db), u: User = Depends(require(FO, ADMIN))):
-    return [row(p) for p in db.query(PurchaseOrder).all()]
+    out = []
+    for p, v in (db.query(PurchaseOrder, Vendor)
+                   .join(Vendor, Vendor.id == PurchaseOrder.vendor_id)
+                   .order_by(PurchaseOrder.id.desc()).all()):
+        d = row(p)
+        d["vendor_name"] = v.name
+        out.append(d)
+    return out
+
+
+@app.get("/goods-receipts")
+def list_grn(db: Session = Depends(get_db), u: User = Depends(require(FO, ADMIN))):
+    out = []
+    for g, p in (db.query(GoodsReceipt, PurchaseOrder)
+                   .join(PurchaseOrder, PurchaseOrder.id == GoodsReceipt.po_id)
+                   .order_by(GoodsReceipt.id.desc()).all()):
+        d = row(g)
+        d["po_number"] = p.po_number
+        out.append(d)
+    return out
 
 
 @app.post("/goods-receipts")
@@ -590,17 +926,46 @@ def add_grn(b: GRNIn, db: Session = Depends(get_db), u: User = Depends(require(F
     po = db.query(PurchaseOrder).filter_by(po_number=b.po_number).first()
     if not po:
         raise HTTPException(404, "PO not found")
+    if db.query(GoodsReceipt).filter_by(grn_number=b.grn_number).first():
+        raise HTTPException(409, f"GRN {b.grn_number} already exists")
     g = GoodsReceipt(po_id=po.id, grn_number=b.grn_number, received_date=b.received_date,
                      received_amount=b.received_amount)
     db.add(g); db.commit()
     audit.log(db, u.id, "create_grn", "goods_receipt", g.id, b.grn_number)
-    return row(g)
+    rematched = rematch_for_po(db, po, u.id, f"GRN {g.grn_number} added to PO {po.po_number}")
+    return {**row(g), "rematched_invoices": rematched}
+
+
+PO_DOC_EXT = {".pdf", ".png", ".jpg", ".jpeg", ".docx", ".txt", ".eml"}
+
+
+async def extract_po_grn_document(kind: str, file: UploadFile, db: Session, u: User):
+    """Reads an uploaded PO / GRN and returns the fields it found. Nothing is saved: the officer checks
+    the values on screen and saves them through the normal POST endpoint."""
+    data, ext = await read_validated(file, PO_DOC_EXT)
+    text, ocr = po_grn_extract.read_document(f"upload{ext}", data)
+    fields, method = po_grn_extract.extract(text, kind)
+    missing = [k for k in po_grn_extract.KINDS[kind] if fields[k] is None]
+    audit.log(db, u.id, f"extract_{kind}", "purchase_order" if kind == "po" else "goods_receipt", None,
+              f"file={uploads.clean_name(file.filename)}, method={method}, ocr={ocr}, missing={len(missing)}")
+    return {"fields": {k: (v.isoformat() if isinstance(v, date) else v) for k, v in fields.items()},
+            "ocr_used": ocr, "method": method, "missing": missing, "text_found": bool(text.strip())}
+
+
+@app.post("/purchase-orders/extract")
+async def extract_po(file: UploadFile = File(...), db: Session = Depends(get_db),
+                     u: User = Depends(require(FO, ADMIN))):
+    return await extract_po_grn_document("po", file, db, u)
+
+
+@app.post("/goods-receipts/extract")
+async def extract_grn(file: UploadFile = File(...), db: Session = Depends(get_db),
+                      u: User = Depends(require(FO, ADMIN))):
+    return await extract_po_grn_document("grn", file, db, u)
 
 
 @app.post("/ledger")
 def add_ledger(b: LedgerIn, db: Session = Depends(get_db), u: User = Depends(require(FO, ADMIN))):
-    if b.entry_type not in ("revenue", "expense"):
-        raise HTTPException(400, "entry_type must be revenue or expense")
     e = LedgerEntry(**b.model_dump(), source="manual")
     db.add(e); db.commit()
     audit.log(db, u.id, "create_ledger_entry", "ledger", e.id, f"{b.entry_type} {b.amount}")
@@ -627,7 +992,7 @@ def invoice_ready(inv):
 
 ALLOWED_EXT = {".pdf", ".png", ".jpg", ".jpeg", ".txt", ".eml"}
 MAX_BYTES = 10 * 1024 * 1024
-MAGIC = {".pdf": b"%PDF", ".png": b"\x89PNG", ".jpg": b"\xff\xd8", ".jpeg": b"\xff\xd8", ".xlsx": b"PK"}
+MAGIC = {".pdf": b"%PDF", ".png": b"\x89PNG", ".jpg": b"\xff\xd8", ".jpeg": b"\xff\xd8", ".xlsx": b"PK", ".docx": b"PK"}
 STATEMENT_EXT = {".csv", ".xlsx", ".pdf", ".png", ".jpg", ".jpeg"}
 
 
@@ -660,9 +1025,13 @@ async def upload_invoice(file: UploadFile = File(...), db: Session = Depends(get
         conf = round(conf * 0.9, 2)
     checks, warnings = agents.verify_fields(fields, doc_text)
     bad_required = [k for k in ("vendor_name", "invoice_number", "total_amount") if checks.get(k) is False]
-    if checks:
-        conf = round(conf * sum(checks.values()) / len(checks), 2)   # only verified fields count fully
-    inv = Invoice(**fields, confidence_score=conf, document_path=path, created_by=u.id)
+    # po_number is still read and still verified (a warning is shown), but it must not lower the score:
+    # the PO is its own record now and many invoices carry none.
+    scored = {k: v for k, v in checks.items() if k != "po_number"}
+    if scored:
+        conf = round(conf * sum(scored.values()) / len(scored), 2)   # only verified fields count fully
+    inv = Invoice(**fields, confidence_score=conf, document_path=path, created_by=u.id,
+                  document_text=(doc_text or "")[:20000] or None)
     if fields["vendor_name"]:
         inv.vendor_id = get_or_create_vendor(db, fields["vendor_name"]).id
     ok = invoice_ready(inv) and conf >= get_settings(db)["ocr_confidence_min"] and not bad_required
@@ -775,6 +1144,7 @@ def process_invoice(iid: int, db: Session = Depends(get_db), u: User = Depends(r
     if action == "approved":
         out["voucher"] = issue_voucher(db, inv, None)
         audit.log(db, u.id, "voucher_issued", "payment", out["voucher"]["payment_id"], out["voucher"]["voucher_number"])
+        maybe_suggest_template(db, inv, u.id)
     return out
 
 
@@ -787,9 +1157,11 @@ def invoice_detail(db, inv):
         x = db.query(model).filter_by(invoice_id=inv.id).order_by(model.id.desc()).first()
         latest[key] = (x, getattr(x, col) if x else None)
     decided_at = latest["decision"][1]
+    after_rematch = bool(latest["decision"][0] and latest["decision"][0].rule_applied == "R5_auto_approve_rematch")
     for key, _, _ in stamps:
         x, ts = latest[key]
-        stale = key != "decision" and x and decided_at and (decided_at - ts).total_seconds() > 300
+        stale = (key != "decision" and not after_rematch and x and decided_at
+                 and (decided_at - ts).total_seconds() > 300)
         d[key] = None if (not x or stale) else row(x)
     p = db.query(Payment).filter_by(invoice_id=inv.id).first()
     if p:
@@ -822,6 +1194,34 @@ def due_soon(days: int = 7, db: Session = Depends(get_db),
         d["days_left"], d["overdue"] = left, left < 0
         out.append(d)
     return out
+
+@app.get("/invoices/no-due-date")
+def no_due_date(db: Session = Depends(get_db), u: User = Depends(require(FO, ADMIN))):
+    """Unpaid invoices that carry no due date. They can never show as due soon or overdue, so they get their own list."""
+    q = (db.query(Invoice)
+           .filter(Invoice.processing_status.in_(["approved", "pending_review"]), Invoice.due_date.is_(None))
+           .order_by(Invoice.id.desc()))
+    return [row(i) for i in q.all()]
+
+
+class DueDateIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    due_date: date
+
+
+@app.patch("/invoices/{iid}/due-date")
+def set_due_date(iid: int, b: DueDateIn, db: Session = Depends(get_db), u: User = Depends(require(FO))):
+    inv = db.get(Invoice, iid)
+    if not inv or inv.processing_status not in ("approved", "pending_review"):
+        raise HTTPException(400, "Invoice not found, or it is already paid or closed")
+    if inv.invoice_date and b.due_date < inv.invoice_date:
+        raise HTTPException(422, "Due date cannot be before the invoice date")
+    old = inv.due_date.isoformat() if inv.due_date else "none"
+    inv.due_date = b.due_date
+    db.commit()
+    audit.log(db, u.id, "set_due_date", "invoice", inv.id, f"due_date {old} -> {b.due_date.isoformat()}")
+    return {"invoice_id": inv.id, "due_date": b.due_date.isoformat()}
+
 
 @app.get("/invoices/{iid}")
 def get_invoice(iid: int, db: Session = Depends(get_db), u: User = Depends(require(FO, ADMIN, AUDITOR))):
@@ -862,6 +1262,31 @@ def review(iid: int, b: DecisionIn, db: Session = Depends(get_db), u: User = Dep
     if b.decision == "approve":
         out["voucher"] = issue_voucher(db, inv, u.id)
         audit.log(db, u.id, "voucher_issued", "payment", out["voucher"]["payment_id"], out["voucher"]["voucher_number"])
+        maybe_suggest_template(db, inv, u.id)
+    return out
+
+
+def batch_integrity(b) -> str:
+    """'verified' = file matches the hash stored at voucher time, 'tampered' = file changed,
+    'missing' = file is gone or unreadable."""
+    try:
+        return "verified" if agents.file_hash(b.file_path) == b.batch_hash else "tampered"
+    except OSError:
+        return "missing"
+
+
+@app.get("/payments")
+def list_payments(db: Session = Depends(get_db), u: User = Depends(require(FO, ADMIN, AUDITOR))):
+    out = []
+    q = (db.query(Payment, PaymentBatch, Invoice)
+           .join(PaymentBatch, PaymentBatch.id == Payment.batch_id)
+           .join(Invoice, Invoice.id == Payment.invoice_id)
+           .order_by(Payment.id.desc()))
+    for p, b, i in q.all():
+        d = row(p)
+        d.update({"batch_hash": b.batch_hash, "integrity": batch_integrity(b),
+                  "vendor_name": i.vendor_name, "invoice_number": i.invoice_number})
+        out.append(d)
     return out
 
 
@@ -871,7 +1296,9 @@ def payment_info(pid: int, db: Session = Depends(get_db), u: User = Depends(requ
     if not p:
         raise HTTPException(404, "Payment not found")
     b = db.get(PaymentBatch, p.batch_id)
-    return {**row(p), "batch_hash": b.batch_hash, "hash_still_valid": agents.file_hash(b.file_path) == b.batch_hash}
+    integrity = batch_integrity(b)
+    return {**row(p), "batch_hash": b.batch_hash, "integrity": integrity,
+            "hash_still_valid": integrity == "verified"}
 
 
 @app.get("/payments/{pid}/file")
@@ -879,10 +1306,34 @@ def payment_file(pid: int, db: Session = Depends(get_db), u: User = Depends(requ
     p = db.get(Payment, pid)
     if not p:
         raise HTTPException(404, "Payment not found")
-    return FileResponse(db.get(PaymentBatch, p.batch_id).file_path)
+    b = db.get(PaymentBatch, p.batch_id)
+    if not os.path.isfile(b.file_path):
+        raise HTTPException(404, "Payment file is missing on the server")
+    return FileResponse(b.file_path)
 
 
 # =============================================================== RECONCILIATION (UC-4, 13)
+def tidy_unmatched_ledger(db: Session) -> int:
+    """Keep at most one 'unmatched_ledger' row per payment (the oldest), and none for a
+    payment that already has a bank-linked result (matched / amount_mismatch / ...).
+    Returns the number of rows removed."""
+    resolved = {pid for (pid,) in db.query(Reconciliation.payment_id)
+                .filter(Reconciliation.payment_id.isnot(None),
+                        Reconciliation.match_status != "unmatched_ledger").distinct()}
+    seen, removed = set(), 0
+    for r in (db.query(Reconciliation)
+                .filter(Reconciliation.match_status == "unmatched_ledger",
+                        Reconciliation.payment_id.isnot(None))
+                .order_by(Reconciliation.id).all()):
+        if r.payment_id in resolved or r.payment_id in seen:
+            db.delete(r)
+            removed += 1
+        else:
+            seen.add(r.payment_id)
+    db.flush()
+    return removed
+
+
 @app.post("/reconciliation/upload")
 async def reconcile_upload(file: UploadFile = File(...), db: Session = Depends(get_db),
                            u: User = Depends(require(FO))):
@@ -934,6 +1385,7 @@ async def reconcile_upload(file: UploadFile = File(...), db: Session = Depends(g
             if inv and inv.processing_status == "approved":
                 inv.processing_status = "paid"
                 paid_ids.append(inv.id)
+    tidy_unmatched_ledger(db)   # one 'not on bank statement' row per payment, not one per upload
     db.commit()
     for iid in paid_ids:
         audit.log(db, u.id, "invoice_paid", "invoice", iid, "matched in bank reconciliation")

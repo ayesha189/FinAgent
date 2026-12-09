@@ -22,12 +22,16 @@ function errorText(data: any, fallback: string): string {
     return fallback;
 }
 
+export function clearSession() {
+    ['finagent_token', 'finagent_role', 'finagent_name', 'finagent_is_primary'].forEach((k) =>
+        localStorage.removeItem(k)
+    );
+}
+
 function handle401(status: number) {
     if (status === 401) {
-        ['finagent_token', 'finagent_role', 'finagent_name', 'finagent_is_primary'].forEach((k) =>
-            localStorage.removeItem(k)
-        );
-        window.location.href = '/login';
+        clearSession();
+        if (window.location.pathname !== '/login') window.location.href = '/login';
     }
 }
 
