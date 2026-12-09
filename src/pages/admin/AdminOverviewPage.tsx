@@ -181,9 +181,9 @@ export const AdminOverviewPage: React.FC<AdminOverviewPageProps> = ({ onNavigate
             name="Risk & Anomaly Agent"
           />
           <AdminServiceRow
-            icon="database"
+            icon="report"
             metric="12 ms"
-            name="finagent"
+            name="Analytics and Reporting Agent"
           />
         </AdminPanel>
 
