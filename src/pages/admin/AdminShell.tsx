@@ -77,11 +77,11 @@ export const AdminShell: React.FC<AdminShellProps> = ({
 
   // Real account details and real alert counts (refreshed on every page change)
   useEffect(() => {
-    api('/auth/me').then((u) => setMe({ name: u.name, email: u.email })).catch(() => {});
+    api('/auth/me').then((u) => setMe({ name: u.name, email: u.email })).catch(() => { });
   }, []);
   useEffect(() => {
-    api<unknown[]>('/admin/registrations').then((r) => setPendingCount(r.length)).catch(() => {});
-    api<unknown[]>('/admin/emails?status=failed&limit=50').then((r) => setFailedMailCount(r.length)).catch(() => {});
+    api<unknown[]>('/admin/registrations?status=pending').then((r) => setPendingCount(r.length)).catch(() => { });
+    api<unknown[]>('/admin/emails?status=failed&limit=50').then((r) => setFailedMailCount(r.length)).catch(() => { });
   }, [currentPath]);
   const alertCount = pendingCount + failedMailCount;
   const displayName = me?.name ?? 'Administrator';
