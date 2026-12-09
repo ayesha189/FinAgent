@@ -896,8 +896,9 @@ async def reconcile_upload(file: UploadFile = File(...), db: Session = Depends(g
     bank_rows = [b for b in bank_rows
                  if _key(b["reference"], b["date"], b["amount"], b["description"]) not in stored]
     skipped = total_rows - len(bank_rows)
-    if not bank_rows:
-        return {"summary": {}, "results": [], "skipped": skipped, "notes": notes}
+        if not bank_rows:
+        return {"summary": {}, "results": [], "skipped": skipped, "notes": notes,
+                "message": f"All {skipped} transaction(s) in this statement were already imported. Nothing new to reconcile."}
 
     pays = db.query(Payment, Invoice).join(Invoice, Invoice.id == Payment.invoice_id)\
              .filter(Payment.payment_status == "issued").all()
@@ -912,8 +913,17 @@ async def reconcile_upload(file: UploadFile = File(...), db: Session = Depends(g
         db.add(bt); db.flush()
         bank_ids[idx] = bt.id
         reporting.post_bank_credit(db, bt)
-    for r in results:
-        db.add(Reconciliation(payment_id=r["payment_id"], bank_transaction_id=bank_ids.get(r["bank_index"]),
+        for r in results:
+        bank_tx_id = bank_ids.get(r["bank_index"])
+        if bank_tx_id is None and r["payment_id"]:
+            # Payment with no bank line: record it once, not again on every later statement
+            already = db.query(Reconciliation).filter(
+                Reconciliation.payment_id == r["payment_id"],
+                Reconciliation.bank_transaction_id.is_(None),
+                Reconciliation.match_status == r["status"]).first()
+            if already:
+                continue
+        db.add(Reconciliation(payment_id=r["payment_id"], bank_transaction_id=bank_tx_id,
                               match_status=r["status"], discrepancy_amount=r["discrepancy"]))
         if r["status"] == "matched" and r["payment_id"]:
             pay = db.get(Payment, r["payment_id"])
